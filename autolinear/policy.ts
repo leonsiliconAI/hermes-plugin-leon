@@ -144,7 +144,7 @@ export function taskPrompt(inIssue: boolean, report: boolean, bot: string) {
     "`move leon` (Leon needs to see, decide or do something; mention him in your message), " +
     '`move watching --who "<who>"` (waiting on someone else\'s reply), ' +
     '`move watching --event "<what>" --stop YYYY-MM-DD` (waiting for an event until a stop date; ' +
-    "Watching keeps this issue as the task: Autotrigger wakes it here when a matching message " +
+    "Watching keeps this issue as the task: the Waker wakes it here when a matching message " +
     "arrives in a #feed-* channel, so never make a Watcher project for one wait), " +
     "`move date --start <RFC 3339 time or YYYY-MM-DD>` (work starts later), " +
     "`move executing --until <45m, 2h or an RFC 3339 time, at most 24h>` (a delegated agent is " +

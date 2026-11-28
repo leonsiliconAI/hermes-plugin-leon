@@ -27,3 +27,13 @@ test("Hermes waits with Watching on the issue, never a new project (Leon, 2026-1
   assert.match(guide, /move it to Watching \(`move watching`\)/);
   assert.match(guide, /Never create a project, Watcher or otherwise, for a single wait/);
 });
+
+test("a watcher gives the Waker context and never picks its feeds (Leon, 2026-11-28)", () => {
+  const guide = hermes22muse.handoffGuide("U0LEON00001");
+  assert.match(guide, /A watcher never picks what it watches/);
+  assert.match(guide, /never name feeds, channels or sources to watch in a watcher/);
+  assert.match(guide, /give the Waker as much context as it can up front/);
+  assert.match(guide, /`@Waker wake`, `@Waker wake <open case>` or `@Waker skip`/);
+  assert.doesNotMatch(guide, /Autotrigger|what to watch for in the #feed-\* channels/);
+  assert.doesNotMatch(autolinear.taskPrompt(true, false, "U0AUTOLIN01"), /Autotrigger/);
+});

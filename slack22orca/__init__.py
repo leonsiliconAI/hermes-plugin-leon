@@ -11,9 +11,11 @@ import logging
 import os
 import sqlite3
 import time
+import uuid
 from contextlib import closing, contextmanager, suppress
 
 from .._bridge import acall, call, on_host
+from ..agent_threads import attributed_reply, open_thread, permalink, wire_replies
 
 logger = logging.getLogger(__name__)
 TARGETS = ("macbook", "mini", "cloud")
@@ -39,13 +41,20 @@ class Orca:
             "mini": os.getenv("SLACK22ORCA_MINI", "Mac mini"),
         }
 
-    async def call(self, host, *args, timeout=12):
+    async def follow_up(self, host, session, text):
+        args = ["orchestration", "send", "--to", f"orca_session_id:{session}",
+                "--subject", "Slack follow-up", "--type", "status", "--body", text]
+        if host == "cloud":
+            return await self.call(host, *args)
+        return await self.call(host, *args, "--on", self.environments[host], local=True)
+
+    async def call(self, host, *args, timeout=12, local=False):
         env = dict(os.environ, ORCA_ENVIRONMENT="", ORCA_PAIRING_CODE="")
         if host == "cloud":
             command = [self.cloud, "--environment", "local"]
         else:
             env["ORCA_USER_DATA_PATH"] = self.profile
-            command = [self.device, "--environment", self.environments[host]]
+            command = [self.device, "--environment", "local" if local else self.environments[host]]
         try:
             process = await asyncio.create_subprocess_exec(
                 *command, *args, "--json", env=env, stdout=asyncio.subprocess.PIPE,
@@ -90,6 +99,9 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state, due);
                 CREATE INDEX IF NOT EXISTS outbox_job ON outbox(job, seq);
+                CREATE TABLE IF NOT EXISTS inbox (
+                    job TEXT NOT NULL, ts TEXT NOT NULL, text TEXT, PRIMARY KEY (job, ts)
+                );
             """)
 
     @contextmanager
@@ -108,7 +120,7 @@ class Store:
         with self.connection() as db:
             return db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is not None
 
-    def save(self, job, *messages):
+    def save(self, job, *messages, input_ts=None):
         with self.connection() as db:
             db.execute(
                 "UPDATE jobs SET state=?, due=?, record=? WHERE id=?",
@@ -118,16 +130,36 @@ class Store:
                 "INSERT INTO outbox(job, text) VALUES (?, ?)",
                 ((job["id"], message) for message in messages),
             )
+            if input_ts is not None:
+                db.execute("UPDATE inbox SET text=NULL WHERE job=? AND ts=?", (job["id"], input_ts))
 
     def due_jobs(self, running):
         with self.connection() as db:
             placeholders = ", ".join("?" for _ in running)
             rows = db.execute(
-                "SELECT record FROM jobs WHERE state != 'done' AND due <= ? "
+                "SELECT record FROM jobs WHERE (state != 'done' OR "
+                "EXISTS (SELECT 1 FROM inbox WHERE inbox.job=jobs.id AND text IS NOT NULL)) AND due <= ? "
                 f"AND id NOT IN ({placeholders}) ORDER BY due LIMIT ?",
                 (time.time(), *running, 8 - len(running)),
             )
             return [json.loads(record) for (record,) in rows]
+
+    def slack_input(self, team, channel, thread, ts, text):
+        with self.connection() as db:
+            job = db.execute("""SELECT id FROM jobs WHERE json_extract(record, '$.team')=?
+                                AND json_extract(record, '$.channel')=? AND json_extract(record, '$.thread')=?
+                                AND json_extract(record, '$.source_thread') IS NOT NULL
+                                AND (state!='done' OR json_extract(record, '$.session') IS NOT NULL)""",
+                             (team, channel, thread)).fetchone()
+            if job is None:
+                return False
+            db.execute("INSERT OR IGNORE INTO inbox VALUES (?, ?, ?)", (job[0], ts, text))
+            return True
+
+    def next_input(self, job):
+        with self.connection() as db:
+            return db.execute("SELECT ts, text FROM inbox WHERE job=? AND text IS NOT NULL ORDER BY ts LIMIT 1",
+                              (job,)).fetchone()
 
     def next_message(self):
         with self.connection() as db:
@@ -172,6 +204,8 @@ class Relay:
         self.store = store
         self.orca = orca
         self.adapter = adapter
+        self.bot = None
+        self.bot_identity = None
 
     def finish(self, job, *messages):
         snapshot = call(__file__, "finishedState", job)
@@ -199,7 +233,16 @@ class Relay:
             if "repoId" not in placement:
                 return {"status": "desktop_unavailable", "reasons": placement["failures"]}
             job["repo_id"] = placement["repoId"]
-        return queue_job(self.store, job)
+        if not job.get("source_thread"):
+            return queue_job(self.store, job)
+        try:
+            root = await open_thread(self.adapter, job["team"], job["channel"],
+                                     job["source_thread"], "Orca", job["id"])
+        except Exception as exc:
+            logger.warning("slack22orca: failed to open agent conversation (%s)", type(exc).__name__)
+            return {"error": "Could not open the Orca conversation in the Slack task channel."}
+        return {**queue_job(self.store, {**job, "thread": root}),
+                "slack_thread": permalink(job["channel"], root)}
 
     async def tick(self, job):
 
@@ -215,6 +258,12 @@ class Relay:
             "log": self.log,
         }
         try:
+            if job.get("session") and (entry := self.store.next_input(job["id"])):
+                ts, text = entry
+                await self.orca.follow_up(job["host"], job["session"], text)
+                self.store.save({**job, "state": "reading", "due": time.time() + POLL_SECONDS},
+                                input_ts=ts)
+                return
             await acall(__file__, "advance", host, job, list(TARGETS), POLL_SECONDS, TRANSCRIPT_LIMIT)
         except Exception:
             logger.exception("slack22orca: could not advance job %s", job["id"])
@@ -228,6 +277,22 @@ class Relay:
             if team and team not in self.adapter._team_clients:
                 raise RuntimeError("workspace_unavailable")
             client = self.adapter._get_client(channel, team_id=team)
+            if job.get("source_thread"):
+                if self.bot is None:
+                    token = os.getenv("SLACK22ORCA_BOT_TOKEN", "").strip()
+                    if not token.startswith("xoxb-") or token == getattr(client, "token", None):
+                        raise RuntimeError("SLACK22ORCA_BOT_TOKEN must be Orca's bot token")
+                    from slack_sdk.web.async_client import AsyncWebClient
+
+                    app = AsyncWebClient(token=token)
+                    auth = await asyncio.wait_for(app.auth_test(), 15)
+                    if not auth.get("ok") or not auth.get("bot_id"):
+                        raise RuntimeError("Orca Slack bot authentication failed")
+                    self.bot_identity = (auth.get("team_id"), auth.get("user_id"), auth["bot_id"])
+                    self.bot = app
+                if self.bot_identity[0] != team:
+                    raise RuntimeError("Orca is installed in a different Slack workspace")
+                client = self.bot
             response = await asyncio.wait_for(client.chat_postMessage(
                 channel=channel, thread_ts=job["thread"], text=text, mrkdwn=False, link_names=False,
                 unfurl_links=False, unfurl_media=False,
@@ -335,6 +400,9 @@ def register(ctx):
         )
         if relay is None or "error" in job:
             return queue_job(None, job)
+        if not job["channel"].startswith(("C", "G")):
+            return {"error": "Delegate from the Slack task channel so Orca can join the conversation."}
+        job.update(id=uuid.uuid4().hex[:16], source_thread=job["thread"], thread=None)
         return await relay.submit_from_model(job)
 
     def wire(_native, adapter):
@@ -344,6 +412,16 @@ def register(ctx):
         from hermes_constants import get_hermes_home
 
         relay = Relay(Store(get_hermes_home() / "slack22orca"), Orca(), adapter)
+        current = relay
+        def receive_orca_reply(event, team, channel, root, ts, actor, text):
+            identity = current.bot_identity
+            if identity and identity[0] == team and (identity[1] == actor or identity[2] == event.get("bot_id")):
+                return False
+            owner = os.getenv("SLACK22ORCA_USER_ID") or os.getenv("AUTOLINEAR_USER_ID")
+            own = actor == getattr(adapter, "_team_bot_user_ids", {}).get(team)
+            return current.store.slack_input(team, channel, root, ts, attributed_reply(event, actor, text, owner, own))
+
+        unwire_replies = wire_replies(adapter, receive_orca_reply)
         worker = asyncio.create_task(relay.run())
         adapter._slack22orca_worker = worker
         disconnect = adapter.disconnect
@@ -356,6 +434,7 @@ def register(ctx):
                     await worker
             finally:
                 adapter.disconnect = disconnect
+                unwire_replies()
                 adapter._slack22orca_worker = None
                 await disconnect(*args, **kwargs)
 
@@ -369,7 +448,7 @@ def register(ctx):
         name="slack22orca_delegate", toolset="slack22orca", handler=delegate, is_async=True,
         schema={
             "name": "slack22orca_delegate",
-            "description": "Delegate work to Orca and relay its messages to this Slack thread. Defaults to "
+            "description": "Delegate work to Orca in a fresh Slack thread in this task channel. Defaults to "
                            "MacBook. If the MacBook cannot take the task, desktop_unavailable means "
                            "nothing was queued and you can start cloud work through Silicon Dot.",
             "parameters": {

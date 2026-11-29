@@ -3,13 +3,16 @@
 import asyncio
 import fcntl
 import hashlib
+import html
 import logging
 import os
+import re
 import sqlite3
 import time
 import uuid
 from contextlib import closing, contextmanager
 from .._bridge import acall_with_host, call
+from ..agent_threads import open_thread
 from .muse import STAMP
 from .progress import Progress
 from .schedules import ScheduleRuns
@@ -101,6 +104,8 @@ class Store:
                            "(SELECT MAX(seq) FROM transcript t WHERE t.handoff=handoffs.id), 0)")
             if "nudged" not in columns:
                 db.execute("ALTER TABLE handoffs ADD COLUMN nudged INTEGER NOT NULL DEFAULT 0")
+            if "source_root" not in columns:
+                db.execute("ALTER TABLE handoffs ADD COLUMN source_root TEXT")
         self.progress = Progress(self.connection)
         self.schedule_runs = ScheduleRuns(self.connection)
 
@@ -110,19 +115,21 @@ class Store:
             db.row_factory = sqlite3.Row
             yield db
 
-    def create(self, team, channel, request, thread, actor, muse_text, thread_text):
-        """Start a handoff for one Slack request. Returns its ID, or None if one already exists."""
-        job_id = operation_id(team, channel, request)
+    def create(self, team, channel, request, thread, actor, muse_text, thread_text, job_id=None):
+        """Queue a new dedicated thread when the caller supplies a fresh handoff ID."""
+        dedicated = job_id is not None and channel.startswith(("C", "G"))
+        job_id = job_id or operation_id(team, channel, request)
         now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM handoffs WHERE id=? OR (team=? AND channel=? AND root=?)",
-                          (job_id, team, channel, thread)).fetchone():
+                          (job_id, team, channel, None if dedicated else thread)).fetchone():
                 return None
             db.execute(
-                """INSERT INTO handoffs(id, team, channel, request, actor, root, activity)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (job_id, team, channel, request, actor, thread, now),
+                """INSERT INTO handoffs(id, team, channel, request, actor, root, activity, source_root)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (job_id, team, channel, request, actor, None if dedicated else thread, now,
+                 thread if dedicated else None),
             )
             db.execute("INSERT INTO inbound(handoff, ts, text) VALUES (?, ?, ?)",
                        (job_id, request, muse_text))
@@ -131,6 +138,26 @@ class Store:
                 self.progress.report(db, (team, channel, thread), "Muse", "", request,
                                      "Assigned. Waiting for the first reply.")
         return job_id
+
+    def set_root(self, job_id, root):
+        with self.connection() as db:
+            db.execute("UPDATE handoffs SET root=? WHERE id=? AND root IS NULL", (root, job_id))
+
+    def slack_reply(self, team, channel, root, ts, text):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = db.execute(
+                "SELECT id FROM handoffs WHERE team=? AND channel=? AND root=? AND source_root IS NOT NULL",
+                (team, channel, root),
+            ).fetchone()
+            if job is None:
+                return False
+            sent = db.execute(
+                "INSERT OR IGNORE INTO inbound(handoff, ts, text) VALUES (?, ?, ?)", (job["id"], f"s{ts}", text),
+            ).rowcount
+            if sent:
+                db.execute("UPDATE handoffs SET due=0, activity=? WHERE id=?", (time.time(), job["id"]))
+            return True
 
     def peer_report(self, team, channel, report):
         route = (team, channel, report["root"])
@@ -168,7 +195,8 @@ class Store:
         """The handoff started by a Slack message, or the one whose thread a message is in."""
         with self.connection() as db:
             return db.execute(
-                "SELECT * FROM handoffs WHERE team=? AND channel=? AND (request=? OR root=?)",
+                "SELECT * FROM handoffs WHERE team=? AND channel=? AND "
+                "((source_root IS NULL AND request=?) OR root=?)",
                 (team, channel, request or "", thread or ""),
             ).fetchone()
 
@@ -256,7 +284,7 @@ class Store:
         with self.connection() as db:
             placeholders = ",".join("?" for _ in running)
             return db.execute(
-                "SELECT * FROM handoffs WHERE actor=? AND due<=? AND root IS NOT NULL "
+                "SELECT * FROM handoffs WHERE actor=? AND due<=? AND (root IS NOT NULL OR source_root IS NOT NULL) "
                 f"AND id NOT IN ({placeholders}) ORDER BY due LIMIT ?",
                 (actor, time.time(), *running, MAX_WORKERS - len(running)),
             ).fetchall()
@@ -266,7 +294,7 @@ class Store:
             return db.execute(
                 """SELECT i.* FROM inbound i JOIN handoffs h ON h.id=i.handoff
                    WHERE i.handoff=? AND i.receipt IS NULL
-                   ORDER BY i.ts != h.request, i.ts LIMIT 1""",
+                   ORDER BY i.ts != h.request, ltrim(i.ts, 'hs') LIMIT 1""",
                 (job_id,),
             ).fetchone()
 
@@ -499,6 +527,44 @@ class Slack:
             raise RuntimeError("Slack returned no matching schedule receipt")
         return response["ts"]
 
+    async def connect_routine(self, team, channel):
+        hermes = self.client({"team": team, "channel": channel})
+        muse = await self.muse_client(team, hermes)
+        try:
+            result = await asyncio.wait_for(muse.conversations_join(channel=channel), 15)
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if response is None or response.get("error") not in (
+                "channel_not_found", "method_not_supported_for_channel_type",
+            ):
+                raise
+            try:
+                result = await asyncio.wait_for(hermes.conversations_invite(
+                    channel=channel, users=self._muse_identity[1],
+                ), 15)
+            except Exception as invite:
+                response = getattr(invite, "response", None)
+                if response is not None and response.get("error") == "already_in_channel":
+                    return
+                raise
+        if not result.get("ok"):
+            raise MuseSlackError("Slack refused to connect Muse to the Routine channel")
+
+    async def post_routine(self, team, channel, run):
+        hermes = self.client({"team": team, "channel": channel})
+        muse = await self.muse_client(team, hermes)
+        user = getattr(self.adapter, "_team_bot_user_ids", {}).get(team, "")
+        notify = not run["trigger_only"] and re.fullmatch(r"[UW][A-Z0-9]+", user)
+        text = f"<@{user}> {html.escape(run['text'], quote=False)}" if notify else run["text"]
+        response = await asyncio.wait_for(muse.chat_postMessage(
+            channel=channel, text=text, mrkdwn=bool(notify), link_names=False,
+            unfurl_links=False, unfurl_media=False,
+            client_msg_id=operation_id("routine", run["schedule_id"], run["run_id"]),
+        ), 15)
+        if not response.get("ok") or not response.get("ts") or response.get("channel") != channel:
+            raise MuseSlackError("Slack returned no matching routine receipt")
+        return response["ts"]
+
 
 class Relay:
     def __init__(self, store, slack, muse, actor, web=None, turns=None, post=None):
@@ -507,6 +573,9 @@ class Relay:
         # post(url, payload, headers) -> HTTP status, for autolinear's Worker. Tests pass a fake.
         self._post = post
         self._unread_retry = {}
+        self._routine_channels = {}
+        self._routine_refresh = 0
+        self._routine_membership = {}
 
     async def pending_approvals(self, muse, job_id):
         """Muse's pending approvals for a side chat: from its app gateway, else muse-mcp's snapshot."""
@@ -601,11 +670,56 @@ class Relay:
                 ts = await self.slack.post_schedule(team, channel, run)
                 self.store.schedule_runs.delivered(run, ts)
 
+    async def publish_routine_runs(self):
+        token = os.environ.get("AUTOLINEAR_TOKEN", "").strip()
+        if not token:
+            return
+        from urllib.parse import urljoin
+
+        import httpx
+
+        now = time.monotonic()
+        if now >= self._routine_refresh:
+            origin = (os.environ.get("HERMES22MUSE_ROUTINES_URL", "").strip()
+                      or os.environ.get("HERMES22MUSE_AUTOLINEAR_URL", "").strip() or ROUTINES_URL)
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.get(urljoin(origin, "/routine-channels"),
+                                            headers={"Authorization": f"Bearer {token}"})
+                response.raise_for_status()
+            channels = response.json()["channels"]
+            self._routine_channels = {job: channel for job, channel in channels.items()
+                                      if isinstance(channel, str) and re.fullmatch(r"[CG][A-Z0-9]+", channel)}
+            self._routine_refresh = now + SCHEDULE_POLL
+        if not self._routine_channels:
+            return
+        team, _ = await self.slack.schedule_feed()
+        for channel in dict.fromkeys(self._routine_channels.values()):
+            if self._routine_membership.get(channel, 0) > now:
+                continue
+            try:
+                await self.slack.connect_routine(team, channel)
+            except Exception as exc:
+                self._routine_membership.pop(channel, None)
+                LOG.warning("hermes22muse: could not connect Muse to Routine channel %s (%s)",
+                            channel, type(exc).__name__)
+            else:
+                self._routine_membership[channel] = now + ROUTINES_PUSH
+        for run in self.store.schedule_runs.pending_routines():
+            channel = self._routine_channels.get(run["schedule_id"])
+            if channel is None or self._routine_membership.get(channel, 0) <= now:
+                continue
+            try:
+                ts = await self.slack.post_routine(team, channel, run)
+            except Exception as exc:
+                LOG.warning("hermes22muse: could not post Muse's routine in %s (%s)", channel, type(exc).__name__)
+            else:
+                self.store.schedule_runs.routine_delivered(run, ts)
+
     async def watch_schedule_runs(self):
         # Let the gateway and its Slack workspace finish connecting before the first poll.
         await asyncio.sleep(SCHEDULE_POLL)
         while True:
-            for operation in (self.poll_schedule_runs, self.publish_schedule_runs):
+            for operation in (self.poll_schedule_runs, self.publish_schedule_runs, self.publish_routine_runs):
                 try:
                     await asyncio.wait_for(operation(), 120)
                 except Exception as exc:
@@ -652,7 +766,8 @@ class Relay:
                 self.store.mark_nudged(job["id"], job["latest"])
                 continue
             code = await self.post_autolinear("/muse-answer", {
-                "id": f"{job['id']}:{job['latest']}", "channel": job["channel"], "thread": job["root"],
+                "id": f"{job['id']}:{job['latest']}", "channel": job["channel"],
+                "thread": job["source_root"] or job["root"],
                 "handoff": job["id"], "sideChat": call(__file__, "sideChat", job["id"]),
             })
             if code is None:
@@ -727,7 +842,7 @@ class Relay:
             else:
                 report = None
                 if from_muse and item["part"] == 0 and job["channel"].startswith(("C", "G")):
-                    report = ((job["team"], job["channel"], job["root"]), ts,
+                    report = ((job["team"], job["channel"], job["source_root"] or job["root"]), ts,
                               item["report_text"] or item["text"])
                 self.store.delivered(item["seq"], new_dm_root, report)
         return muse_retry
@@ -745,6 +860,11 @@ class Relay:
         job_id = job["id"]
         retry = None
         try:
+            if job["root"] is None:
+                root = await open_thread(self.slack.adapter, job["team"], job["channel"],
+                                         job["source_root"], "Muse", job_id)
+                self.store.set_root(job_id, root)
+                job = self.store.handoff(job_id)
             # Deliver durable thread posts even when the Muse connection is down.
             retry = await self.flush_slack(job)
             async with asyncio.timeout(45):

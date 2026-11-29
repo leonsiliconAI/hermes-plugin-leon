@@ -86,6 +86,24 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             ("macbook", "worktree", "create"),
         ])
 
+    async def test_slack_reply_wakes_only_the_orca_session_linked_to_its_thread(self):
+        root = "1794000001.000016"
+        self.client.chat_postMessage.return_value = {"ok": True, "channel": CHANNEL, "ts": root}
+        job = plugin.request_job(**self.request())
+        job.update(source_thread=THREAD, thread=None)
+        opened = await self.relay.submit_from_model(job)
+        self.assertTrue(opened["slack_thread"].endswith(root.replace(".", "")))
+        queued, = self.store.due_jobs(set())
+        self.store.save({**queued, "state": "done", "session": "session-1", "host": "macbook"})
+        self.orca.follow_up = AsyncMock()
+        ts = "1794000101.000013"
+        self.assertFalse(self.store.slack_input(TEAM, CHANNEL, THREAD, ts, "Do not forward"))
+        for _ in range(2):
+            self.assertTrue(self.store.slack_input(TEAM, CHANNEL, root, ts, "Check the release build"))
+        await self.relay.tick(self.store.due_jobs(set())[0])
+        self.orca.follow_up.assert_awaited_once_with("macbook", "session-1", "Check the release build")
+        self.assertIsNone(self.store.next_input(job["id"]))
+
     async def test_deferred_device_check_survives_restart_and_never_uses_cloud(self):
         self.orca.call.side_effect = [
             plugin.OrcaError("remote_runtime_unavailable"),

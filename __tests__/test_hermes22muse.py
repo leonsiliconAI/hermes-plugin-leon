@@ -480,6 +480,10 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         posted = slack.post_schedule.await_args.args[2]
         self.assertEqual(posted["text"], "Muse reminder due: Bring the tripod\nMuse schedule: alarm\nMuse run: scheduled-run")
         self.assertEqual(slack.post_schedule.await_args_list[0].args[2]["run_id"], posted["run_id"])
+        [routine] = restarted.store.schedule_runs.pending_routines()
+        self.assertEqual(routine["schedule_id"], "legacy")
+        restarted.store.schedule_runs.routine_delivered(routine, REQUEST)
+        self.assertEqual(restarted.store.schedule_runs.pending_routines(), [])
 
     def test_schedule_setup_replaces_the_entire_prompt_and_preserves_existing_timing(self):
         new = schedule_request("   Bring the tripod   ", "tomorrow at 9 AM America/Toronto")
@@ -491,6 +495,30 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Keep its ID, timing, time zone, enabled state, and recurrence", updated)
         with self.assertRaises(ValueError):
             schedule_request("Bring the tripod", "tomorrow", "alarm")
+
+    async def test_muse_connects_to_each_routine_channel_and_posts_each_run_once(self):
+        project = "CROUTINE"
+        other_project = "COTHER"
+        slack = SimpleNamespace(schedule_feed=AsyncMock(return_value=(TEAM, CHANNEL)),
+                                connect_routine=AsyncMock(),
+                                post_routine=AsyncMock(return_value=REQUEST))
+        relay = Relay(self.store, slack, self.muse, OWNER)
+        relay._routine_channels = {"daily": project, "weekly": other_project}
+        relay._routine_refresh = float("inf")
+        schedule = {"id": "daily", "title": "Hermes handoff: Daily brief", "schedule_key": "daily@09:00"}
+        self.store.schedule_runs.record([schedule], [], 100)
+        self.store.schedule_runs.record([schedule], [
+            {"job_id": "daily", "run_id": "daily-1", "scheduled_for_utc": 110, "trigger_reason": "scheduled"},
+        ], 120)
+        with patch.dict(os.environ, {"AUTOLINEAR_TOKEN": "test"}):
+            await relay.publish_routine_runs()
+            await relay.publish_routine_runs()
+        self.assertEqual(slack.connect_routine.await_args_list, [mock_call(TEAM, project), mock_call(TEAM, other_project)])
+        slack.post_routine.assert_awaited_once()
+        self.assertEqual(slack.post_routine.await_args.args[:2], (TEAM, project))
+        self.assertEqual(slack.post_routine.await_args.args[2]["run_id"], "daily-1")
+        self.assertEqual(self.store.schedule_runs.pending_routines(), [])
+        self.assertEqual(self.store.schedule_runs.pending()[0]["run_id"], "daily-1")
 
 
     def quiet_for(self, seconds):
@@ -690,6 +718,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             raw_message=event, reply_to_message_id=None,
         ))
         self.adapter._register_mentioned_thread = Mock()
+        self.adapter._handle_slack_message_impl = AsyncMock()
         constants = SimpleNamespace(get_hermes_home=lambda: self.directory)
         with patch.dict(sys.modules, {"hermes_constants": constants, **GATEWAY}), \
                 patch.object(plugin, "keep_crash_log"):
@@ -729,12 +758,13 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def build_turn(self, ts=REQUEST, name="leon-1-test", **raw):
         return await self.adapter._build_message_event({"ts": ts, "user": OWNER, **raw}, name=name)
 
-    async def test_handoff_threads_under_leons_message_with_everything_sent(self):
+    async def test_each_handoff_gets_a_new_thread_and_replies_go_only_to_that_muse_chat(self):
         guide = self.hooks["pre_llm_call"](platform="slack")["context"]
         self.assertIn(f"mention <@{OWNER}>", guide)
         self.assertIn("muse_handoff", guide)
         self.assertIn("Handle routine work you can complete yourself", guide)
-        self.assertIn("Send only the browser steps through grok_bot_send", guide)
+        self.assertIn("Drive the grok-box browser yourself", guide)
+        self.assertIn("Keep all research and task execution with yourself or the assigned agent", guide)
         self.assertIn("Use Muse for research and complex work", guide)
         self.assertIn("Set up every Muse reminder and routine with muse_schedule", guide)
         self.assertIn("A watcher is a project in the Watcher status", guide)
@@ -742,44 +772,57 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("target desktop", guide)
         result = self.call("muse_handoff", task="Summarize LEON-1 and its open questions")
         self.assertEqual(result["status"], "not_delivered")
-        self.assertEqual(result["handoff"], JOB)
-        self.assertEqual(result["side_chat"], f"https://muse.ai/thread/{JOB}")
-        job = self.store.handoff(JOB)
-        self.assertEqual(job["root"], REQUEST)
-        self.assertIn("first person", guide)
-        sent = self.store.next_inbound(JOB)["text"]
-        self.assertEqual(sent, "Summarize LEON-1 and its open questions")
-        [thread_post] = [row["text"] for row in self.store.pending_output(JOB)]
-        self.assertIn(f"Side chat: https://muse.ai/thread/{JOB}", thread_post)
-        self.assertTrue(thread_post.endswith("\n\n" + sent))
-        self.assertIn("already belongs", self.call("muse_handoff", task="again")["error"])
-        # AutoLinear leaves Leon's replies in this thread where they are.
-        self.assertTrue(self.adapter._hermes22muse_handoff_thread(TEAM, CHANNEL, REQUEST))
-        self.assertFalse(self.adapter._hermes22muse_handoff_thread(TEAM, CHANNEL, LATER))
+        job_id = result["handoff"]
+        other_id = self.call("muse_handoff", task="Independent research")["handoff"]
+        self.assertNotEqual(job_id, other_id)
+        self.assertEqual(result["side_chat"], f"https://muse.ai/thread/{job_id}")
+        self.assertIsNone(result["slack_thread"])
+        self.assertEqual(self.store.handoff(job_id)["source_root"], REQUEST)
 
-        # Leon writes in the thread; Hermes forwards it.
-        self.session.update(thread_id=REQUEST, message_id=LATER)
-        self.assertIn(JOB, self.hooks["pre_llm_call"](platform="slack")["context"])
-        self.assertEqual(self.call("muse_reply", text="Only the blockers")["handoff"], JOB)
-        self.assertEqual(self.store.pending_output(JOB)[-1]["text"], "Sent to Muse as you\nOnly the blockers")
-        self.assertEqual(self.store.next_inbound(JOB)["text"], "Summarize LEON-1 and its open questions")
-        self.assertEqual(self.call("muse_wait")["status"], "not_delivered")
+        relay = self.adapter._hermes22muse_relay
+        relay.muse = FakeMuse()
+        for handoff in (job_id, other_id):
+            await relay.tick(self.store.handoff(handoff))
+        root = self.store.handoff(job_id)["root"]
+        other_root = self.store.handoff(other_id)["root"]
+        self.assertNotIn(root, (REQUEST, other_root))
+        opens = [value.kwargs for value in self.client.chat_postMessage.await_args_list
+                 if "thread_ts" not in value.kwargs]
+        self.assertEqual([p["blocks"][0]["block_id"] for p in opens], ["leonsilicon_agent_thread/muse"] * 2)
+        self.assertEqual(relay.muse.sends[0], (job_id, "Summarize LEON-1 and its open questions"))
+        self.assertTrue(self.adapter._hermes22muse_handoff_thread(TEAM, CHANNEL, root))
+
+        event = {"type": "message", "user": OWNER, "channel": CHANNEL, "thread_ts": root,
+                 "ts": "1795000200.000001", "text": "Only the blockers"}
+        for _ in range(2):
+            await self.adapter._handle_slack_message_impl(event, {"team_id": TEAM})
+        self.assertEqual(self.store.next_inbound(job_id)["text"], "Only the blockers")
+        self.assertIsNone(self.store.next_inbound(other_id))
+        await relay.tick(self.store.handoff(job_id))
+        self.assertEqual(relay.muse.sends.count((job_id, "Only the blockers")), 1)
+        self.assertIsNone(self.store.next_inbound(job_id))
+
+        self.session.update(thread_id=root, message_id=event["ts"])
+        self.assertIn(job_id, self.hooks["pre_llm_call"](platform="slack")["context"])
+        self.assertEqual(self.call("muse_reply", text="Include dates")["handoff"], job_id)
+        self.assertEqual(self.store.pending_output(job_id)[-1]["text"], "Sent to Muse as you\nInclude dates")
 
     async def test_a_tool_that_returns_muses_answer_marks_it_read(self):
         import time
 
-        self.call("muse_handoff", task="Is keto bad for my LDL?", wait_seconds=0)
+        job_id = self.call("muse_handoff", task="Is keto bad for my LDL?", wait_seconds=0)["handoff"]
+        self.store.set_root(job_id, LATER)
         now = time.time()
         with self.store.connection() as db:
-            db.execute("UPDATE inbound SET receipt='sent' WHERE handoff=?", (JOB,))
+            db.execute("UPDATE inbound SET receipt='sent' WHERE handoff=?", (job_id,))
             db.executemany("INSERT INTO transcript(handoff, id, role, text) VALUES (?, ?, ?, ?)",
-                           [(JOB, "sent", "user", "Is keto bad for my LDL?"),
-                            (JOB, "reply", "assistant", "Test your lipids.")])
+                           [(job_id, "sent", "user", "Is keto bad for my LDL?"),
+                            (job_id, "reply", "assistant", "Test your lipids.")])
             # Muse is quiet and the relay found no approval waiting since it answered.
             db.execute("UPDATE handoffs SET busy=0, polled=?, changed=?, approvals=0, approvals_wanted=?, "
-                       "approvals_at=? WHERE id=?", (now, now - 30, now - 2, now - 1, JOB))
-        self.assertEqual([row["id"] for row in self.store.unread_answers(OWNER, now - 3600)], [JOB])
-        self.assertEqual(self.call("muse_wait")["status"], "answered")
+                       "approvals_at=? WHERE id=?", (now, now - 30, now - 2, now - 1, job_id))
+        self.assertEqual([row["id"] for row in self.store.unread_answers(OWNER, now - 3600)], [job_id])
+        self.assertEqual(self.call("muse_wait", handoff=job_id)["status"], "answered")
         self.assertEqual(self.store.unread_answers(OWNER, now - 3600), [])
 
     async def test_a_live_plugin_reload_keeps_using_the_running_relay(self):
@@ -867,7 +910,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.client.chat_postMessage.assert_awaited_once()
 
         self.session.update(thread_id=root)
-        self.call("muse_handoff", task="Research the plan with Codex and Grok Bot", wait_seconds=0)
+        self.store.create(TEAM, CHANNEL, REQUEST, root, OWNER, "Research the plan", "Sent to Muse")
         self.assertEqual(self.store.handoff(JOB)["root"], root)
         route = (TEAM, CHANNEL, root)
         event = SimpleNamespace(source=SimpleNamespace(
@@ -1273,11 +1316,12 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.progress.read((TEAM, CHANNEL, REQUEST)))
 
     async def test_waiting_tools_report_a_pending_approval(self):
-        self.assertEqual(self.call("muse_handoff", task="Book the usual table for Friday")["status"], "not_delivered")
+        handoff = self.call("muse_handoff", task="Book the usual table for Friday")
+        self.assertEqual(handoff["status"], "not_delivered")
         now = relay_module.time.time()
         with self.store.connection() as db:
             db.execute("UPDATE handoffs SET approvals=1, approvals_at=?, approvals_wanted=?", (now, now - 1))
-        result = self.call("muse_wait")
+        result = self.call("muse_wait", handoff=handoff["handoff"])
         self.assertEqual((result["status"], result["approvals_pending"]), ("waiting_for_approval", 1))
         self.assertIn("!muse approval-allow <code>", result["next"])
         self.assertIn("Payments, purchases, money transfers", result["next"])
@@ -1719,17 +1763,20 @@ class MuseAppToolTests(ToolTests):
         self.addCleanup(patcher.stop)
 
     async def test_waiting_tools_report_a_pending_approval(self):
-        self.assertEqual(self.call("muse_handoff", task="Check the App Store review")["status"], "not_delivered")
+        handoff = self.call("muse_handoff", task="Check the App Store review")
+        approvals = json.dumps(PENDING).replace(JOB, handoff["handoff"]).encode()
+        self.gateway.answers[("GET", "/approvals")] = (200, "application/json", approvals)
+        self.assertEqual(handoff["status"], "not_delivered")
         now = relay_module.time.time()
         with self.store.connection() as db:
             db.execute("UPDATE handoffs SET approvals=1, approvals_at=?, approvals_wanted=?", (now, now - 1))
-        result = self.call("muse_wait")
+        result = self.call("muse_wait", handoff=handoff["handoff"])
         self.assertEqual(result["status"], "waiting_for_approval")
         self.assertEqual([approval["approval"] for approval in result["approvals"]], ["ap-1"])
         self.assertIn("muse_approve", result["next"])
         self.assertNotIn("Beeper", result["next"])
         # Answering or reporting clears the old count so the next muse_wait does not bounce on it.
-        self.assertEqual(self.call("muse_wait")["status"], "not_delivered")
+        self.assertEqual(self.call("muse_wait", handoff=handoff["handoff"])["status"], "not_delivered")
 
     async def test_stale_approval_count_from_another_chat_does_not_block_muse_wait(self):
         other_only = {"pending_approvals": [
@@ -1737,11 +1784,12 @@ class MuseAppToolTests(ToolTests):
              "reason": "Other side chat"},
         ]}
         self.gateway.answers[("GET", "/approvals")] = (200, "application/json", json.dumps(other_only).encode())
-        self.assertEqual(self.call("muse_handoff", task="Check the paper")["status"], "not_delivered")
+        handoff = self.call("muse_handoff", task="Check the paper")
+        self.assertEqual(handoff["status"], "not_delivered")
         now = relay_module.time.time()
         with self.store.connection() as db:
             db.execute("UPDATE handoffs SET approvals=1, approvals_at=?, approvals_wanted=?", (now, now - 1))
-        result = self.call("muse_wait")
+        result = self.call("muse_wait", handoff=handoff["handoff"])
         self.assertEqual(result["status"], "not_delivered")
         self.assertNotIn("approvals", result)
         self.assertNotIn("approvals_pending", result)
@@ -1750,13 +1798,15 @@ class MuseAppToolTests(ToolTests):
         self.assertIn("No handoff found", self.call("muse_approvals", handoff="unknown")["error"])
 
     async def test_approve_tool_clears_cached_approvals_for_the_handoff(self):
-        self.call("muse_handoff", task="Sign in to apple.com")
+        handoff = self.call("muse_handoff", task="Sign in to apple.com")
+        approvals = json.dumps(PENDING).replace(JOB, handoff["handoff"]).encode()
+        self.gateway.answers[("GET", "/approvals")] = (200, "application/json", approvals)
         now = relay_module.time.time()
         with self.store.connection() as db:
             db.execute("UPDATE handoffs SET approvals=1, approvals_at=?, approvals_wanted=?", (now, now - 1))
         self.assertEqual(self.call("muse_approve", approval="ap-1", decision="allow_once")["status"], "allowed")
-        self.assertIsNone(self.store.approvals(JOB)["count"])
-        self.assertEqual(self.call("muse_wait")["status"], "not_delivered")
+        self.assertIsNone(self.store.approvals(handoff["handoff"])["count"])
+        self.assertEqual(self.call("muse_wait", handoff=handoff["handoff"])["status"], "not_delivered")
 
     async def test_hermes_answers_an_approval_and_works_the_app_as_leon(self):
         self.assertEqual(len(self.call("muse_approvals")["approvals"]), 2)

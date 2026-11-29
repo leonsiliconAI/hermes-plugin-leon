@@ -93,7 +93,6 @@ function finishedState(job) {
 	};
 	delete next.prompt;
 	delete next.operation;
-	delete next.previous;
 	return next;
 }
 async function started(host, job, session) {
@@ -252,7 +251,10 @@ async function read(host, job, poll, limit) {
 	const overlap = transcriptOverlap(job.previous ?? [], keys, Boolean(page.limited));
 	const messages = transcriptMessages(page.entries.slice(overlap.start), overlap.gap);
 	delete job.read_unavailable;
-	if (page.state === "done") await host.save(finishedState(job), [...messages, "Orca finished the turn."]);
+	if (page.state === "done") await host.save(finishedState({
+		...job,
+		previous: keys
+	}), [...messages, "Orca finished the turn."]);
 	else await host.save({
 		...job,
 		previous: keys,

@@ -9,9 +9,11 @@ import os
 import re
 import sys
 import time
+import uuid
 from contextlib import suppress
 
 from .._bridge import blocking, call
+from ..agent_threads import attributed_reply, wire_replies
 from .muse import Muse
 from .museweb import ROUTES, MuseApiError, MuseLoginRequired, MuseWeb, MuseWebError
 from .progress import wire_progress_delivery
@@ -32,8 +34,8 @@ HANDOFF_SCHEMA = {
     "name": "muse_handoff",
     "description": (
         "Hand research or complex work from Leon's Slack request to Muse in a new side chat, and "
-        "wait for Muse's answer. Posts a reply in the current Slack task thread showing exactly what "
-        "was sent; Muse's replies and your follow-ups appear in that thread. Muse sees nothing but "
+        "wait for Muse's answer. Opens a new Muse conversation in the Slack task channel showing exactly what "
+        "was sent. Slack replies in that thread go to Muse and Muse's replies appear there. Muse sees "
         "`task`, so make it self-contained. Returns Muse's messages with status answered, status "
         "waiting_for_approval if Muse needs Leon's approval (the result's `next` says how to answer "
         "it), or status working if Muse is still busy after about five minutes (then call muse_wait)."
@@ -436,6 +438,7 @@ def register(ctx):
             host = {
                 "lookup": blocking(lookup), "find": blocking(find),
                 "handoffId": operation_id, "create": blocking(store.create),
+                "newHandoffId": lambda: str(uuid.uuid4()) if hasattr(store, "set_root") else None,
                 "followUp": blocking(store.follow_up), "answer": blocking(answer),
                 "approvals": blocking(store.approvals), "wantApprovals": blocking(store.want_approvals),
                 "clearApprovals": blocking(store.clear_approvals),
@@ -657,6 +660,16 @@ def register(ctx):
             lambda team, channel, thread: current.store.progress.is_thread(team, channel, thread)
             or current.store.find(team or "", channel or "", thread=thread) is not None)
         adapter._hermes_task_report_edit = revise_peer_report
+        def receive_muse_reply(event, team, channel, root, ts, actor, text):
+            bot_id = current.slack._muse_bot_id
+            if current.slack._muse_identity == (team, actor) or (bot_id and event.get("bot_id") == bot_id):
+                return False
+            own = actor == getattr(adapter, "_team_bot_user_ids", {}).get(team)
+            if own and text.startswith(("Sent to Muse as you", "Muse\n", "You in Muse\n")):
+                return False
+            return current.store.slack_reply(team, channel, root, ts, attributed_reply(event, actor, text, owner, own))
+
+        unwire_replies = wire_replies(adapter, receive_muse_reply)
         build = getattr(adapter, "_build_message_event", None)
 
         if callable(build):
@@ -707,6 +720,7 @@ def register(ctx):
                 del adapter._hermes22muse_owns_request
                 del adapter._hermes22muse_handoff_thread
                 del adapter._hermes_task_report_edit
+                unwire_replies()
                 if callable(build) and adapter._build_message_event is build_in_task_thread:
                     adapter._build_message_event = build
                 adapter.disconnect = disconnect

@@ -12,6 +12,7 @@ import errno
 import json
 import logging
 import os
+import secrets
 import socket
 import subprocess
 import threading
@@ -84,10 +85,11 @@ class Forwarder:
     another copy of this plugin (an older one, before a live reload's restart) already forwards it.
     """
 
-    def __init__(self, port, dial, popen=subprocess.Popen):
+    def __init__(self, port, dial, popen=subprocess.Popen, wake=None):
         self.port = port
         self.dial = dial
         self.popen = popen
+        self.wake = wake
         self._lock = threading.Lock()
         self._listener = None
         self.shared = False
@@ -132,6 +134,8 @@ class Forwarder:
 
     def _carry(self, connection):
         try:
+            if self.wake is not None:
+                self.wake()
             child = self.popen(self.dial(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, bufsize=0)
         except OSError:
@@ -145,7 +149,9 @@ class Forwarder:
                     data = connection.recv(65536)
                     if not data:
                         break
-                    child.stdin.write(data)
+                    remaining = memoryview(data)
+                    while remaining:
+                        remaining = remaining[child.stdin.write(remaining):]
                     self.last_activity = time.monotonic()
             except OSError:
                 pass
@@ -166,11 +172,17 @@ class Forwarder:
         except OSError:
             pass
         finally:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             connection.close()
             try:
                 child.kill()
             except OSError:
                 pass
+            child.wait()
+            child.stdout.close()
 
 
 class Waker:
@@ -180,31 +192,36 @@ class Waker:
     (2026-11-26: paused about 30 s after a task's Chrome started, back in half a second on
     EnsureSandBox, every process intact). Never raises."""
 
-    MIN_INTERVAL = 60
+    MIN_INTERVAL = 15
 
     def __init__(self, config, opener=urllib.request.urlopen, clock=time.monotonic):
         self.config = config
         self.opener = opener
         self.clock = clock
         self._last = None
+        self._lock = threading.Lock()
 
     def configured(self):
         return bool(self.config.wake_url and self.config.wake_token)
 
     def wake(self, force=False):
         """The run state Cursor reports, or None when not configured, rate-limited or failed."""
-        if not self.configured() or (not force and self._last is not None
-                                     and self.clock() - self._last < self.MIN_INTERVAL):
+        if not self.configured():
             return None
-        self._last = self.clock()
-        request = urllib.request.Request(self.config.wake_url, data=b"{}", method="POST", headers={
-            "Authorization": f"Bearer {self.config.wake_token}", "Content-Type": "application/json"})
-        try:
-            with self.opener(request, timeout=20) as response:
-                return json.loads(response.read() or b"{}").get("runState")
-        except (urllib.error.URLError, OSError, ValueError):
-            LOG.warning("grok-box-browser: couldn't wake the Grok box", exc_info=True)
-            return None
+        with self._lock:
+            if not force and self._last is not None and self.clock() - self._last < self.MIN_INTERVAL:
+                return None
+            self._last = self.clock()
+            request = urllib.request.Request(self.config.wake_url, data=b"{}", method="POST", headers={
+                "Authorization": f"Bearer {self.config.wake_token}",
+                "Content-Type": "application/json",
+                "User-Agent": "hermes-grok-box-browser/1.1"})
+            try:
+                with self.opener(request, timeout=5) as response:
+                    return json.loads(response.read() or b"{}").get("runState")
+            except (urllib.error.URLError, OSError, ValueError):
+                LOG.warning("grok-box-browser: couldn't wake the Grok box", exc_info=True)
+                return None
 
 
 class Broker:
@@ -270,14 +287,19 @@ class Broker:
         The relay (in Hermes's Beeper inbox, on this host) reads the request within a minute, and
         also adds the setup to the next message any Grok bot gets while the box is down."""
         shared = self.config.shared
+        temporary = os.path.join(shared, f"repair-request.{secrets.token_hex(8)}.tmp")
         try:
             os.makedirs(shared, exist_ok=True)
-            temporary = os.path.join(shared, "repair-request.json.tmp")
             with open(temporary, "w") as handle:
                 json.dump({"at": int(time.time() * 1000)}, handle)
             os.replace(temporary, os.path.join(shared, "repair-request.json"))
         except OSError:
             LOG.warning("grok-box-browser: couldn't leave a repair request", exc_info=True)
+        finally:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
         try:
             with open(os.path.join(shared, "repair-status.json")) as handle:
                 return json.load(handle)
@@ -327,9 +349,10 @@ def make_provider_class(base):
                 raise ValueError("GROK_BOX_BROWSER_TOKEN is not set")
             task = current_task(task_id)
             if self.broker.waker is not None:
-                self.broker.waker.wake()  # cheap while it's awake; at most once a minute
-            opened = self.broker.request("POST", "/v1/sessions", {"task": task}, timeout=90)
-            info = call(__file__, "sessionInfo", task, self.broker.config.local_port, opened["ws"],
+                self.broker.waker.wake()
+            opened = self.broker.request("POST", "/v1/sessions", {"task": task, "reconnect": True}, timeout=90)
+            endpoint = opened.get("reconnect_ws") or opened["ws"]
+            info = call(__file__, "sessionInfo", task, self.broker.config.local_port, endpoint,
                         int(opened.get("seeded") or 0))
             LOG.info("grok-box-browser: %s uses the box browser %s", task_id, task)
             return info
@@ -387,14 +410,14 @@ def _retire_loop(broker):
             LOG.debug("grok-box-browser: retire pass failed", exc_info=True)
 
 
-KEEPALIVE_EVERY = 180
+KEEPALIVE_EVERY = 10
 KEEPALIVE_ACTIVE = 300
 
 
 def keepalive_once(forwarder, waker, now):
     """Wake the box if a browser carried traffic recently, so Grok Bot doesn't pause it mid-task."""
     if forwarder.last_activity and now - forwarder.last_activity < KEEPALIVE_ACTIVE:
-        return waker.wake(force=True)
+        return waker.wake()
     return None
 
 
@@ -411,8 +434,8 @@ def register(ctx):
     from agent.browser_provider import BrowserProvider
 
     config = Config()
-    forwarder = Forwarder(config.local_port, config.dial)
     waker = Waker(config)
+    forwarder = Forwarder(config.local_port, config.dial, wake=waker.wake)
     broker = Broker(config, forwarder, waker=waker)
     ctx.register_browser_provider(make_provider_class(BrowserProvider)(broker))
     if waker.configured() and not any(thread.name == "grok-box-keepalive" for thread in threading.enumerate()):

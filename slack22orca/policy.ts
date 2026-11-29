@@ -180,7 +180,6 @@ export function finishedState(job: Job) {
   const next = { ...job, state: "done", due: 0 };
   delete next.prompt;
   delete next.operation;
-  delete next.previous;
   return next;
 }
 
@@ -339,7 +338,10 @@ async function read(host: OrcaHost, job: Job, poll: number, limit: number) {
   const messages = transcriptMessages(page.entries.slice(overlap.start), overlap.gap);
   delete job.read_unavailable;
   if (page.state === "done") {
-    await host.save(finishedState(job), [...messages, "Orca finished the turn."]);
+    await host.save(finishedState({ ...job, previous: keys }), [
+      ...messages,
+      "Orca finished the turn.",
+    ]);
   } else {
     await host.save({ ...job, previous: keys, due: host.now() + poll }, messages);
   }

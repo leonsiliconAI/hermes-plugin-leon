@@ -103,12 +103,30 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  broker?.stopAll();
+  await broker?.stopAll();
   const closed = new Promise((resolve) => (broker ? broker.server.close(resolve) : resolve()));
   broker?.server.closeAllConnections();
   await closed;
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+async function upgradeStatus(endpoint) {
+  const socket = net.connect(broker.server.address().port, "127.0.0.1");
+  try {
+    socket.setTimeout(2000, () => socket.destroy(new Error("CDP upgrade timed out")));
+    socket.write(
+      `GET ${endpoint} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+    );
+    let reply = "";
+    for await (const chunk of socket) {
+      reply += chunk;
+      if (reply.includes("\r\n")) return Number(reply.split(" ")[1]);
+    }
+    throw new Error("No CDP upgrade response");
+  } finally {
+    socket.destroy();
+  }
+}
 
 test("Grok Bot's seed cookies become setCookies params", () => {
   const now = 1_800_000_000;
@@ -256,6 +274,43 @@ test("the DevTools websocket passes through the broker", async () => {
   assert.equal(upgrade.upgrade, "/devtools/browser/abc");
   assert.equal(upgrade.origin, undefined);
   socket.destroy();
+});
+
+test("concurrent tasks reserve different Chrome slots during startup", async () => {
+  await start();
+  const [first, duplicate, other] = await Promise.all([
+    broker.open("leon-1"),
+    broker.open("leon-1"),
+    broker.open("leon-2"),
+  ]);
+  assert.equal(first.ws, duplicate.ws);
+  assert.equal(chromes.length, 2);
+  assert.equal(new Set(chromes.map(({ slot }) => slot)).size, 2);
+  assert.notEqual(first.ws, other.ws);
+});
+
+test("Hermes can reconnect after an idle Chrome and the broker restart", async () => {
+  await start();
+  const { body } = await api("POST", "/v1/sessions", { task: "leon-1", reconnect: true });
+  assert.match(body.reconnect_ws, /^\/r\/[A-Za-z0-9_-]{24}\/devtools\/browser\/current$/);
+  assert.equal(await upgradeStatus(body.reconnect_ws), 101);
+  clock += 31 * 60_000;
+  broker.sweep();
+  assert.equal(await upgradeStatus(body.reconnect_ws), 101);
+  assert.equal(chromes.length, 2);
+
+  await broker.stopAll();
+  await new Promise((resolve) => broker.server.close(resolve));
+  await start();
+  assert.equal(await upgradeStatus(body.reconnect_ws), 101);
+  assert.equal(await upgradeStatus(body.ws), 404);
+  assert.equal(chromes.length, 3);
+  assert.equal(seeds.length, 1);
+  assert.ok(chromes.every(({ profile }) => profile === chromes[0].profile));
+
+  assert.equal((await api("POST", "/v1/sessions/leon-1/retire")).body.retired, true);
+  assert.equal(await upgradeStatus(body.reconnect_ws), 404);
+  assert.equal(chromes.length, 3);
 });
 
 test("idle browsers stop, the oldest idle one makes room, and retired profiles go after a week", async () => {

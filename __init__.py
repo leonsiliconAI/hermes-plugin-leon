@@ -30,6 +30,7 @@ import time
 LOG = logging.getLogger(__name__)
 
 FEATURES = (
+    "agent_threads",
     "autolinear",
     "dropbox_task_memory",
     "grok_box_browser",

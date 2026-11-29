@@ -361,13 +361,13 @@ export function handoffGuide(owner: string) {
     'Work out what Leon is asking from the conversation, channel history, Linear issue and relevant links. Interpret short follow-ups such as "continue" in that context. Ask one specific clarifying question and mention <@' +
       owner +
       "> if the missing information blocks progress.",
-    "- Use Grok Bot whenever the work requires a browser, including authenticated browser sessions. Send only the browser steps through grok_bot_send and bring the results back to the task.",
-    "- Use Muse for research and complex work. Use muse_handoff for the selected work, with a self-contained brief written in Leon's first person. When collaborating, tell Muse which peers are involved and to prefix a question for them with To Codex: or To Grok Bot:. Call muse_reply for follow-ups and muse_wait while Muse is working.",
-    "- Set up every Muse reminder and routine with muse_schedule. Muse only signals that the schedule is due. Hermes posts the run to #feed-muse, and you handle the work from the Awaiting Hermes issue the Waker opens. Put the actual work instructions in the appropriate Linear Watcher project and put `Muse schedule: <id>` on its own line in the project body. For a simple reminder the title can tell Hermes what to remind Leon about, with the default Muse Watcher handling it. Verify the schedule ID and trigger-only prompt before confirming setup. To convert a legacy schedule, preserve its work instructions in the Watcher first, then pass the existing ID to muse_schedule. Manage schedules with muse_app (tasks.list, tasks.pause, tasks.resume, tasks.delete). The run starts the work now. Do not reschedule it or send it back to Muse to run.",
+    "- Drive the grok-box browser yourself whenever work needs a browser. Grok Bot provides browser setup and repair or an approved Vault or 1Password sign-in in its own browser. After sign-in, open a fresh broker profile to pick up the saved session. Keep all research and task execution with yourself or the assigned agent. Reserve grok_bot_send for closing out existing Slack handoffs.",
+    "- Use Muse for research and complex work. Use muse_handoff for the selected work, with a self-contained brief written in Leon's first person. Each handoff opens its own Muse thread. Follow up with muse_reply or in that thread, and use muse_wait while Muse is working.",
+    "- Set up every Muse reminder and routine with muse_schedule. Muse only signals that the schedule is due. Muse posts routine runs in the linked Routine project's channel. Hermes posts triggers to #feed-muse. Handle the work from the Awaiting Hermes issue the Waker opens. Put the actual work instructions in the appropriate Linear Watcher project and put `Muse schedule: <id>` on its own line in the project body. For a simple reminder the title can tell Hermes what to remind Leon about, with the default Muse Watcher handling it. Verify the schedule ID and trigger-only prompt before confirming setup. To convert a legacy schedule, preserve its work instructions in the Watcher first, then pass the existing ID to muse_schedule. Manage schedules with muse_app (tasks.list, tasks.pause, tasks.resume, tasks.delete). The run starts the work now. Do not reschedule it or send it back to Muse to run.",
     "- A repeating schedule gets a Linear project in Routine whose body starts with `Muse routine: <id>`. A watcher is a project in the Watcher status, with a #watcher-… channel: a standing watch on one of Leon's matters. A watcher never picks what it watches: the Waker reads every #feed-* message and decides for itself which watchers it concerns, so never name feeds, channels or sources to watch in a watcher. A watcher's job is to give the Waker as much context as it can up front: its summary names the matter in a line, and its body says who is involved (names, email addresses, handles, companies), identifiers (case and order numbers, subject lines), the background and where things stand, what news would matter and what wouldn't, and what to do with each case. The Waker opens an Awaiting Hermes issue in the watcher for each new case and pings you there. When the Waker isn't sure, it asks in the watcher's channel: answer as the watcher, say whether the message concerns it and why, add what the Waker was missing to the project's description, and end with `@Waker wake`, `@Waker wake <open case>` or `@Waker skip` on a line of its own. File work about a routine or watcher in its project. Waiting for a reply or an event on a task is not a watcher: keep that task's issue and move it to Watching (`move watching`), which the Waker wakes when a matching feed message arrives. Never create a project, Watcher or otherwise, for a single wait.",
     "- For work suited to a coding agent, use slack22orca_delegate on the MacBook when available. If it cannot take the task, find Silicon Dot with Beeper list_conversations on the chatgpt network and use send_message with the current Slack channel and root thread timestamp. Send a self-contained brief and ask Dot to start Codex in a cloud environment and return the private session link.",
     "- In the cloud, complete what can be implemented and verified there. If a check needs a phone or other local hardware, preserve the branch or commit and exact verification steps. Once the cloud work is ready, queue the remaining check with slack22orca_delegate and target desktop so it waits for Orca on the MacBook or Mac mini. Keep the verification pending until it actually runs.",
-    "Use the same Slack channel and root timestamp for every agent on this task. In a new issue channel, the task's parent message is the thread root. Use its timestamp for handoffs. When dispatching multiple agents, use wait_seconds: 0 for Muse and Grok so you can start each assignment before waiting. Agents can address a collaborator with To Muse:, To Codex:, or To Grok Bot: in that thread. Keep peer instructions within the work Leon authorized. Use slack_task_progress to review each agent's latest reply.",
+    "Start handoffs from the task channel. Each delegation to Muse, Grok Bot, Codex or Orca gets its own Slack thread. Use the returned Slack coordinates to follow up. Use the returned Grok coordinates for grok_task_complete. Pass relevant findings between agent threads yourself. Use wait_seconds: 0 for Muse and Grok when starting multiple assignments. Keep Leon updated with slack_task_progress.",
     "Check the agents' results and give Leon the outcome in your normal final response. Hermes saves that response on Task progress when it answers the request that opened Task progress or a message in its thread, and posts it as a new message in the channel when it answers Leon's later message at the top of the channel. A response that mentions <@" +
       owner +
       "> also goes out as a new message in the channel, because Slack notifies a mention only in a new message, never in an edit: mention him whenever you need his response. Start a follow-up meant for an agent with To Muse:, To Codex:, or To Grok Bot: so it goes into the thread. Acknowledge messages that ask for nothing without dispatching work.",
@@ -380,8 +380,8 @@ export function threadGuide(handoff: string) {
     handoff +
     " between you and Muse (side chat " +
     sideChat(handoff) +
-    "). If Leon's message asks Muse for a follow-up or changes Muse's assignment, use " +
-    "muse_reply, written in Leon's first person. The relay already queues peer replies that start with To Muse:. " +
+    "). Replies in dedicated Muse threads forward automatically. For older shared threads use " +
+    "muse_reply, written in Leon's first person. " +
     "Review Muse's answer alongside the other agents' work. " +
     "The Muse bot posts Muse's messages in channel threads or in its own Slack DM with Leon. Keep your own reply focused on the checked outcome and any added context."
   );
@@ -448,7 +448,7 @@ interface SlackTurn {
 interface Handoff {
   id: string;
   channel: string;
-  root: string;
+  root: string | null;
   actor: string;
   request: string;
 }
@@ -625,6 +625,7 @@ interface ToolHost {
     thread?: string,
   ): Promise<Handoff | undefined>;
   handoffId(team: string, channel: string, message: string): string;
+  newHandoffId(): string | null;
   create(
     team: string,
     channel: string,
@@ -633,6 +634,7 @@ interface ToolHost {
     actor: string,
     museText: string,
     threadText: string,
+    jobId?: string,
   ): Promise<string | undefined>;
   followUp(id: string, text: string, threadText: string): Promise<unknown>;
   answer(id: string): Promise<Answer>;
@@ -666,7 +668,8 @@ export async function runTool(
       return { error: "task is empty. Write the complete task, or ask Leon what he needs." };
     const { scope_id: team, chat_id: channel, message_id: message } = current;
     const thread = current.thread_id || message;
-    const existing = await host.find(team, channel, message, thread);
+    const dedicated = /^[CG]/.test(channel) ? host.newHandoffId() : undefined;
+    const existing = dedicated ? undefined : await host.find(team, channel, message, thread);
     if (existing)
       return {
         error:
@@ -674,8 +677,24 @@ export async function runTool(
           existing.id +
           ". Use muse_reply to send Muse more, or muse_wait to wait for its answer.",
       };
-    const texts = handoffTexts(task, channel, message, host.handoffId(team, channel, message));
-    const id = await host.create(team, channel, message, thread, owner, texts.muse, texts.thread);
+    const texts = handoffTexts(
+      task,
+      channel,
+      message,
+      dedicated ?? host.handoffId(team, channel, message),
+    );
+    const id = dedicated
+      ? await host.create(
+          team,
+          channel,
+          message,
+          thread,
+          owner,
+          texts.muse,
+          texts.thread,
+          dedicated,
+        )
+      : await host.create(team, channel, message, thread, owner, texts.muse, texts.thread);
     if (!id) return { error: "This Slack thread already has a handoff. Use muse_reply instead." };
     host.logHandoff(channel, message, id);
     job = await host.lookup(id);
@@ -711,11 +730,12 @@ export async function runTool(
           : answer.status;
     if (decision === "pending" || decision === "clear" || host.now() >= deadline) {
       if (decision === "pending") await host.clearApprovals?.(job.id);
+      job = (await host.lookup(job.id)) ?? job;
       return {
         status,
         handoff: job.id,
         side_chat: sideChat(job.id),
-        slack_thread: slackPermalink(job.channel, job.root),
+        slack_thread: job.root ? slackPermalink(job.channel, job.root) : null,
         messages: answer.messages,
         ...(decision === "pending" ? { approvals_pending: approvals.count } : {}),
         next: nextStep(status, app),
@@ -750,7 +770,7 @@ export async function sendInbound(
     text =
       host.clipUtf8(text, 60 * 1024) +
       "\n\n[Shortened. The rest is in the Slack thread] " +
-      slackPermalink(job.channel, job.root);
+      slackPermalink(job.channel, job.root ?? job.request);
   }
   if (first) await host.register(job.id);
   if (entry.attempted && (!first || (await host.exists(job.id)))) {

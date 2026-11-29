@@ -41,6 +41,14 @@ class ScheduleRuns:
                     text TEXT NOT NULL, receipt TEXT, PRIMARY KEY (schedule_id, run_id)
                 );
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(muse_schedule_runs)")}
+            if "trigger_only" not in columns:
+                db.execute("ALTER TABLE muse_schedule_runs ADD COLUMN trigger_only INTEGER NOT NULL DEFAULT 1")
+            if "routine_receipt" not in columns:
+                db.execute("ALTER TABLE muse_schedule_runs ADD COLUMN routine_receipt TEXT")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(muse_schedules)")}
+            if "trigger_only" not in columns:
+                db.execute("ALTER TABLE muse_schedules ADD COLUMN trigger_only INTEGER NOT NULL DEFAULT 1")
 
     def record(self, schedules, runs, now):
         with self.connect() as db:
@@ -51,21 +59,21 @@ class ScheduleRuns:
                 if not isinstance(job, str) or not SCHEDULE_ID.fullmatch(job):
                     continue
                 title = schedule.get("title")
-                if (schedule.get("is_heartbeat") or schedule.get("mode") == "heartbeat"
-                        or not isinstance(title, str) or not title.startswith(TITLE_PREFIX)):
-                    db.execute("DELETE FROM muse_schedules WHERE id=?", (job,))
-                    continue
-                title = " ".join(title[len(TITLE_PREFIX):].split())[:200]
-                if not title:
-                    continue
                 cadence = schedule.get("cadence")
                 key = schedule.get("schedule_key")
                 run_once = ((isinstance(cadence, dict) and cadence.get("kind") == "runonce")
                             or (isinstance(key, str) and key.startswith("runonce@")))
+                trigger_only = isinstance(title, str) and title.startswith(TITLE_PREFIX)
+                if (schedule.get("is_heartbeat") or schedule.get("mode") == "heartbeat"
+                        or (run_once and not trigger_only)):
+                    db.execute("DELETE FROM muse_schedules WHERE id=?", (job,))
+                    continue
+                title = (" ".join(title.removeprefix(TITLE_PREFIX).split())[:200]
+                         if isinstance(title, str) else "") or job
                 kind = "reminder" if run_once else "routine"
-                db.execute("""INSERT INTO muse_schedules VALUES (?, ?, ?, ?)
-                              ON CONFLICT(id) DO UPDATE SET title=excluded.title, kind=excluded.kind""",
-                           (job, title, kind, now))
+                db.execute("""INSERT INTO muse_schedules(id, title, kind, since, trigger_only) VALUES (?, ?, ?, ?, ?)
+                              ON CONFLICT(id) DO UPDATE SET title=excluded.title, kind=excluded.kind,
+                              trigger_only=excluded.trigger_only""", (job, title, kind, now, trigger_only))
             known = {row["id"]: row for row in db.execute("SELECT * FROM muse_schedules")}
             for run in runs:
                 if not isinstance(run, dict) or not isinstance(run.get("job_id"), str):
@@ -79,14 +87,27 @@ class ScheduleRuns:
                     continue
                 job = schedule["id"]
                 text = f"Muse {schedule['kind']} due: {schedule['title']}\nMuse schedule: {job}\nMuse run: {run_id}"
-                db.execute("INSERT OR IGNORE INTO muse_schedule_runs VALUES (?, ?, ?, ?, NULL)",
-                           (job, run_id, due, text))
+                db.execute("""INSERT OR IGNORE INTO muse_schedule_runs(schedule_id, run_id, due, text, trigger_only)
+                              VALUES (?, ?, ?, ?, ?)""", (job, run_id, due, text, schedule["trigger_only"]))
 
     def pending(self):
         with self.connect() as db:
-            return db.execute("SELECT * FROM muse_schedule_runs WHERE receipt IS NULL ORDER BY due").fetchall()
+            return db.execute(
+                "SELECT * FROM muse_schedule_runs WHERE trigger_only=1 AND receipt IS NULL ORDER BY due"
+            ).fetchall()
+
+    def pending_routines(self):
+        with self.connect() as db:
+            return db.execute("""SELECT r.* FROM muse_schedule_runs r
+                                 JOIN muse_schedules s ON s.id=r.schedule_id
+                                 WHERE s.kind='routine' AND r.routine_receipt IS NULL ORDER BY r.due""").fetchall()
 
     def delivered(self, run, ts):
         with self.connect() as db:
             db.execute("UPDATE muse_schedule_runs SET receipt=? WHERE schedule_id=? AND run_id=?",
+                       (ts, run["schedule_id"], run["run_id"]))
+
+    def routine_delivered(self, run, ts):
+        with self.connect() as db:
+            db.execute("UPDATE muse_schedule_runs SET routine_receipt=? WHERE schedule_id=? AND run_id=?",
                        (ts, run["schedule_id"], run["run_id"]))

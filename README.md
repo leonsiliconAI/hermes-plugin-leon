@@ -8,6 +8,7 @@ Each feature is a folder here, with its own README, `__init__.py` and `policy.ts
 
 | Feature                                                    | Does                                                                                                 |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| [agent-threads](agent_threads/README.md)                   | Opens dedicated Slack conversations for agent handoffs and relays Codex replies through Silicon Dot  |
 | [autolinear](autolinear/README.md)                         | Gives each of Leon's Slack messages in his Hermes DM or a project channel a Linear issue and channel |
 | [dropbox-task-memory](dropbox_task_memory/README.md)       | Reads and saves Hermes's per-issue notes in Dropbox `/Agents/Memory`                                 |
 | [grok-box-browser](grok_box_browser/README.md)             | A Chrome per Linear task in the Grok box, behind Hermes's browser tools (`grok-box` provider)        |

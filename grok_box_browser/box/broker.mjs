@@ -13,9 +13,10 @@ import net from "node:net";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.1.0";
 const TASK = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SECRET_PATH = /^\/s\/([A-Za-z0-9_-]{24})(\/.*)?$/;
+const RECONNECT_PATH = /^\/r\/([A-Za-z0-9_-]{24})\/devtools\/browser\/current$/;
 
 export function settings(env = process.env) {
   const home = env.GBB_HOME || "/workspace/hermes-browsers";
@@ -100,6 +101,14 @@ export function chromeLauncher(config, log) {
     const display = config.displayBase + slot;
     const port = config.cdpBase + slot;
     const processes = [];
+    function track(child) {
+      const closed = new Promise((resolve) => child.once("close", resolve));
+      child.on("error", (error) =>
+        log("warn", "browser process failed", { task, error: error.code }),
+      );
+      processes.push({ child, closed });
+      return closed;
+    }
     const env = { ...process.env };
     if (!config.headless) {
       // A display a crashed run left behind keeps its lock file; Xvfb refuses to start over it.
@@ -110,7 +119,7 @@ export function chromeLauncher(config, log) {
         [`:${display}`, "-screen", "0", "1920x1200x24", "-nolisten", "tcp", "-noreset"],
         { detached: true, stdio: "ignore" },
       );
-      processes.push(xvfb);
+      void track(xvfb);
       env.DISPLAY = `:${display}`;
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
@@ -128,26 +137,30 @@ export function chromeLauncher(config, log) {
     if (config.headless) args.push("--headless=new");
     args.push("about:blank");
     const chrome = spawn(config.chrome, args, { detached: true, stdio: "ignore", env });
-    processes.push(chrome);
+    const exited = track(chrome);
+    let stopping;
+    function signal(name) {
+      for (const { child } of processes) {
+        if (!child.pid) continue;
+        try {
+          process.kill(-child.pid, name);
+        } catch {}
+      }
+    }
     log("info", "chrome starting", { task, slot, display, port });
     return {
       port,
       display,
       stop() {
-        for (const child of processes.reverse()) {
-          try {
-            process.kill(-child.pid, "SIGTERM");
-          } catch {}
-        }
-        setTimeout(() => {
-          for (const child of processes) {
-            try {
-              process.kill(-child.pid, "SIGKILL");
-            } catch {}
-          }
-        }, 5000).unref();
+        if (stopping) return stopping;
+        signal("SIGTERM");
+        const timer = setTimeout(() => signal("SIGKILL"), 2000).unref();
+        stopping = Promise.all(processes.map(({ closed }) => closed)).finally(() =>
+          clearTimeout(timer),
+        );
+        return stopping;
       },
-      exited: new Promise((resolve) => chrome.once("exit", resolve)),
+      exited,
     };
   };
 }
@@ -157,12 +170,24 @@ export async function applyCookies(wsUrl, cookies, WebSocketImpl = globalThis.We
   if (!cookies.length) return 0;
   if (typeof WebSocketImpl !== "function") throw new Error("this runtime has no WebSocket client");
   const socket = new WebSocketImpl(wsUrl);
-  await new Promise((resolve, reject) => {
-    socket.onopen = resolve;
-    socket.onerror = () => reject(new Error("couldn't reach Chrome's DevTools socket"));
-  });
   let next = 0;
+  let failure;
+  let rejectOpen;
   const pending = new Map();
+  const opened = new Promise((resolve, reject) => {
+    socket.onopen = resolve;
+    rejectOpen = reject;
+  });
+  function fail(message) {
+    if (failure) return;
+    failure = new Error(message);
+    rejectOpen(failure);
+    for (const settle of pending.values()) settle({ error: failure });
+    pending.clear();
+  }
+  socket.onerror = () => fail("couldn't reach Chrome's DevTools socket");
+  socket.onclose = () => fail("Chrome's DevTools socket closed during cookie setup");
+  const timer = setTimeout(() => fail("Chrome cookie setup timed out"), 15_000);
   socket.onmessage = (event) => {
     const message = JSON.parse(String(event.data));
     const settle = pending.get(message.id);
@@ -172,6 +197,7 @@ export async function applyCookies(wsUrl, cookies, WebSocketImpl = globalThis.We
   };
   const send = (method, params) =>
     new Promise((resolve, reject) => {
+      if (failure) return reject(failure);
       const id = ++next;
       pending.set(id, (message) =>
         message.error ? reject(new Error(message.error.message)) : resolve(message.result),
@@ -180,22 +206,26 @@ export async function applyCookies(wsUrl, cookies, WebSocketImpl = globalThis.We
     });
   let applied = 0;
   try {
+    await opened;
     for (let start = 0; start < cookies.length; start += 200) {
       const batch = cookies.slice(start, start + 200);
       try {
         await send("Storage.setCookies", { cookies: batch });
         applied += batch.length;
       } catch {
+        if (failure) throw failure;
         // One malformed cookie fails the whole batch: retry it one cookie at a time.
         for (const cookie of batch) {
           try {
             await send("Storage.setCookies", { cookies: [cookie] });
             applied += 1;
           } catch {}
+          if (failure) throw failure;
         }
       }
     }
   } finally {
+    clearTimeout(timer);
     socket.close();
   }
   return applied;
@@ -216,7 +246,9 @@ async function waitForChrome(port, timeoutMs = 30_000, fetchImpl = fetch) {
 function readState(file) {
   try {
     const state = JSON.parse(fs.readFileSync(file, "utf8"));
-    return state && typeof state.tasks === "object" ? state : { tasks: {} };
+    return state?.tasks && typeof state.tasks === "object" && !Array.isArray(state.tasks)
+      ? state
+      : { tasks: {} };
   } catch {
     return { tasks: {} };
   }
@@ -247,17 +279,28 @@ export function createBroker(config, deps = {}) {
   const running = new Map(); // task -> session
   const bySecret = new Map(); // secret -> session
   const starting = new Map(); // task -> Promise<session>
+  const stopping = new Map(); // task -> Promise of its old browser exiting
+  const slots = new Set(); // occupied by a launch, a running browser, or a browser still exiting
+  const reconnectTasks = new Map();
+  for (const [task, entry] of Object.entries(state.tasks)) {
+    if (
+      TASK.test(task) &&
+      /^[A-Za-z0-9_-]{24}$/.test(entry.reconnectSecret ?? "") &&
+      !entry.retiredAt
+    )
+      reconnectTasks.set(entry.reconnectSecret, task);
+  }
 
   function save() {
     if (deps.state) return;
     fs.mkdirSync(config.home, { recursive: true });
     const temporary = stateFile + ".tmp";
-    fs.writeFileSync(temporary, JSON.stringify(state, null, 2));
+    fs.writeFileSync(temporary, JSON.stringify(state, null, 2), { mode: 0o600 });
     fs.renameSync(temporary, stateFile);
   }
 
   function record(task) {
-    state.tasks[task] ??= { created: now(), lastUsed: now() };
+    if (!Object.hasOwn(state.tasks, task)) state.tasks[task] = { created: now(), lastUsed: now() };
     return state.tasks[task];
   }
 
@@ -265,60 +308,92 @@ export function createBroker(config, deps = {}) {
     session.lastActive = now();
   }
 
-  function describe(session) {
-    return {
+  function describe(session, reconnect) {
+    const info = {
       task: session.task,
       ws: `/s/${session.secret}${session.wsPath}`,
       http: `/s/${session.secret}`,
       seeded: session.seeded,
     };
+    if (reconnect) {
+      const entry = record(session.task);
+      if (!entry.reconnectSecret) {
+        entry.reconnectSecret = randomBytes(18).toString("base64url");
+        reconnectTasks.set(entry.reconnectSecret, session.task);
+        save();
+      }
+      info.reconnect_ws = `/r/${entry.reconnectSecret}/devtools/browser/current`;
+    }
+    return info;
   }
 
-  function stopTask(task, reason) {
+  function revokeReconnect(entry) {
+    if (!entry?.reconnectSecret) return;
+    reconnectTasks.delete(entry.reconnectSecret);
+    delete entry.reconnectSecret;
+  }
+
+  function stopTask(task, reason, reuseSlot = false) {
     const session = running.get(task);
     if (!session) return false;
     running.delete(task);
     bySecret.delete(session.secret);
-    session.handle.stop();
+    const stopped = (async () => session.handle.stop())().finally(() => {
+      if (!reuseSlot) slots.delete(session.slot);
+      stopping.delete(task);
+    });
+    stopping.set(task, stopped);
     record(task).lastUsed = now();
     save();
     log("info", "chrome stopped", { task, reason });
-    return true;
+    return stopped.then(() => true);
   }
 
-  function freeSlot() {
-    const used = new Set([...running.values()].map((session) => session.slot));
-    for (let slot = 0; slot < config.max; slot++) if (!used.has(slot)) return slot;
+  async function reserveSlot() {
+    for (let slot = 0; slot < config.max; slot++) {
+      if (slots.has(slot)) continue;
+      slots.add(slot);
+      return slot;
+    }
     // Full: give the least recently used idle browser's slot to the new task.
     const idle = [...running.values()]
       .filter((session) => now() - session.lastActive > 120_000)
       .sort((a, b) => a.lastActive - b.lastActive)[0];
     if (!idle) return -1;
-    stopTask(idle.task, "evicted");
+    await stopTask(idle.task, "evicted", true);
     return idle.slot;
   }
 
   async function start(task) {
-    const slot = freeSlot();
+    const slot = await reserveSlot();
     if (slot < 0) {
       const error = new Error(`all ${config.max} browsers are busy`);
       error.status = 503;
       throw error;
     }
-    const profile = path.join(profiles, task);
-    const entry = record(task);
-    delete entry.retiredAt;
-    fs.mkdirSync(profile, { recursive: true });
-    const handle = await launch({ task, slot, profile });
-    let version;
+    let handle;
     try {
-      version = await wait(handle.port);
+      const profile = path.join(profiles, task);
+      fs.mkdirSync(profile, { recursive: true });
+      handle = await launch({ task, slot, profile });
+      const version = await wait(handle.port);
+      return await attach(task, slot, handle, version);
     } catch (error) {
-      handle.stop();
+      try {
+        await handle?.stop();
+      } finally {
+        slots.delete(slot);
+      }
       throw error;
     }
+  }
+
+  async function attach(task, slot, handle, version) {
+    const entry = record(task);
     const wsUrl = String(version.webSocketDebuggerUrl || "");
     const wsPath = wsUrl.replace(/^ws:\/\/[^/]+/, "");
+    if (!wsPath.startsWith("/devtools/browser/"))
+      throw new Error("Chrome returned no browser endpoint");
     let seeded = 0;
     if (!entry.seededAt) {
       try {
@@ -339,57 +414,61 @@ export function createBroker(config, deps = {}) {
       secret: randomBytes(18).toString("base64url"),
       lastActive: now(),
     };
-    running.set(task, session);
-    bySecret.set(session.secret, session);
+    delete entry.retiredAt;
     entry.lastUsed = now();
     save();
+    running.set(task, session);
+    bySecret.set(session.secret, session);
     handle.exited?.then(() => {
       if (running.get(task) === session) {
-        running.delete(task);
-        bySecret.delete(session.secret);
-        log("warn", "chrome exited", { task });
+        void stopTask(task, "chrome exited");
       }
     });
     return session;
   }
 
-  async function open(task) {
-    if (!TASK.test(String(task ?? ""))) {
+  async function open(task, reconnect = false) {
+    if (typeof task !== "string" || !TASK.test(task)) {
       const error = new Error("task must be lowercase letters, digits and hyphens");
       error.status = 400;
       throw error;
     }
+    if (stopping.has(task)) await stopping.get(task);
     const current = running.get(task);
     if (current) {
       touch(current);
       record(task).lastUsed = now();
-      return describe(current);
+      return describe(current, reconnect);
     }
     if (!starting.has(task))
       starting.set(
         task,
         start(task).finally(() => starting.delete(task)),
       );
-    return describe(await starting.get(task));
+    return describe(await starting.get(task), reconnect);
   }
 
-  function retire(task) {
-    stopTask(task, "retired");
-    const entry = state.tasks[task];
+  async function closeTask(task, retire = false) {
+    if (starting.has(task)) await starting.get(task).catch(() => {});
+    const entry = Object.hasOwn(state.tasks, task) ? state.tasks[task] : null;
     if (!entry) return false;
-    entry.retiredAt ??= now();
+    revokeReconnect(entry);
+    if (retire) entry.retiredAt ??= now();
+    const closed = stopTask(task, retire ? "retired" : "requested");
     save();
-    return true;
+    await (closed || stopping.get(task));
+    return retire || Boolean(closed);
   }
 
   function sweep() {
     for (const session of running.values())
-      if (now() - session.lastActive > config.idleMs) stopTask(session.task, "idle");
+      if (now() - session.lastActive > config.idleMs) void stopTask(session.task, "idle");
     for (const [task, entry] of Object.entries(state.tasks)) {
-      if (running.has(task)) continue;
+      if (running.has(task) || starting.has(task) || stopping.has(task)) continue;
       const retired = entry.retiredAt && now() - entry.retiredAt > config.retainMs;
       const abandoned = now() - (entry.lastUsed ?? entry.created ?? 0) > config.unusedMs;
       if (!retired && !abandoned) continue;
+      revokeReconnect(entry);
       fs.rmSync(path.join(profiles, task), { recursive: true, force: true });
       delete state.tasks[task];
       log("info", "profile deleted", { task, reason: retired ? "retired" : "unused" });
@@ -485,7 +564,7 @@ export function createBroker(config, deps = {}) {
     const [, task, action] = route;
     if (request.method === "POST" && !task) {
       const body = await readBody(request);
-      return json(response, 200, await open(body.task));
+      return json(response, 200, await open(body.task, body.reconnect === true));
     }
     if (request.method === "POST" && task && action === "release") {
       const session = running.get(task);
@@ -493,23 +572,32 @@ export function createBroker(config, deps = {}) {
       return json(response, 200, { released: Boolean(session) });
     }
     if (request.method === "POST" && task && action === "retire")
-      return json(response, 200, { retired: retire(task) });
+      return json(response, 200, { retired: await closeTask(task, true) });
     if (request.method === "DELETE" && task && !action)
-      return json(response, 200, { stopped: stopTask(task, "requested") });
+      return json(response, 200, { stopped: await closeTask(task) });
     return json(response, 404, { error: "not_found" });
   }
 
-  function upgrade(request, socket, head) {
+  async function upgrade(request, socket, head) {
     const url = new URL(request.url ?? "/", "http://broker");
     const secret = SECRET_PATH.exec(url.pathname);
-    const session = secret && bySecret.get(secret[1]);
+    const reconnect = RECONNECT_PATH.exec(url.pathname);
+    let session = secret && bySecret.get(secret[1]);
+    let target = secret && (secret[2] || "/") + url.search;
+    const task = reconnect && reconnectTasks.get(reconnect[1]);
+    if (task) {
+      await open(task);
+      if (reconnectTasks.get(reconnect[1]) === task) session = running.get(task);
+      target = session?.wsPath;
+    }
     if (!session) {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       return;
     }
+    if (socket.destroyed) return;
     touch(session);
     const upstream = net.connect(session.port, "127.0.0.1", () => {
-      const lines = [`${request.method} ${(secret[2] || "/") + url.search} HTTP/1.1`];
+      const lines = [`${request.method} ${target} HTTP/1.1`];
       for (const [name, value] of upstreamHeaders(request.rawHeaders, session.port))
         lines.push(`${name}: ${value}`);
       upstream.write(lines.join("\r\n") + "\r\n\r\n");
@@ -535,17 +623,26 @@ export function createBroker(config, deps = {}) {
         json(response, error.status ?? 500, { error: String(error.message ?? error) });
     });
   });
-  server.on("upgrade", upgrade);
+  server.on("upgrade", (request, socket, head) => {
+    socket.on("error", () => socket.destroy());
+    upgrade(request, socket, head).catch(() => {
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+    });
+  });
 
   return {
     server,
     open,
-    retire,
-    stop: stopTask,
+    retire: (task) => closeTask(task, true),
+    stop: closeTask,
     sweep,
     list,
-    stopAll() {
-      for (const task of running.keys()) stopTask(task, "shutdown");
+    async stopAll() {
+      await Promise.allSettled(starting.values());
+      await Promise.all([
+        ...stopping.values(),
+        ...[...running.keys()].map((task) => stopTask(task, "shutdown")),
+      ]);
     },
   };
 }
@@ -556,8 +653,8 @@ async function main() {
   const janitor = setInterval(() => broker.sweep(), 60_000);
   const shutdown = () => {
     clearInterval(janitor);
-    broker.stopAll();
-    broker.server.close(() => process.exit(0));
+    broker.server.close();
+    void broker.stopAll().finally(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   };
   process.on("SIGTERM", shutdown);

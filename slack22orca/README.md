@@ -2,7 +2,7 @@
 
 Part of the [leon plugin](../README.md), and a Hermes plugin of its own until 2026-11-26.
 
-Hermes hands a Slack task to Codex in a new Orca worktree. Orca’s commentary and final reply appear as Hermes bot messages in the same Slack thread while Codex works.
+Hermes hands a Slack task to Codex in a new Orca worktree. Orca’s commentary and final reply appear in a dedicated Slack conversation under the Orca app for Hermes tool handoffs. Slack follow-ups are passed to that Orca session.
 
 ## Use
 
@@ -16,7 +16,7 @@ In a conversation where Hermes answers, type `!orca <task>`. Mention Hermes if t
 !orca desktop repo=leonsilicon.ai Verify the linked build on the connected phone
 ```
 
-Hermes can call `slack22orca_delegate` during a Slack model turn with a self-contained `task`, optional `repo`, and optional `target`. The gateway supplies the Slack route from the current turn. The model tool defaults to `macbook` and checks the requested repository and Codex before queuing the launch. `desktop_unavailable` means no launch was queued, so Hermes can start the work through Silicon Dot in a Codex cloud environment.
+Hermes can call `slack22orca_delegate` during a Slack model turn with a self-contained `task`, optional `repo`, and optional `target`. The gateway opens a new Orca thread in the current task channel. Set `SLACK22ORCA_BOT_TOKEN` to the [Orca app](../agent_threads/@assets/orca-slack-app.json)'s bot token for these handoffs. The model tool defaults to `macbook` and checks the requested repository and Codex before queuing the launch. `desktop_unavailable` means no launch was queued, so Hermes can start the work through Silicon Dot in a Codex cloud environment.
 
 Use `target: desktop` for deferred checks that require local hardware. Include the branch or commit and the verification steps. Orca tries the MacBook first and then the Mac mini. If neither can take the job, the gateway keeps it queued across restarts and retries every five minutes. The agent checks whether the required hardware is connected before reporting verification. Explicit `auto`, the default for `!orca`, tries MacBook, Mac mini, then Orca on Hermes Cloud. Every candidate needs the repository registered and Codex installed. Worktrees use the repository’s default base and skip setup hooks.
 

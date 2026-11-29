@@ -126,7 +126,8 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(info["bb_session_id"], "leon-532")
         self.assertEqual(info["features"]["seeded_cookies"], 2433)
         method, url, headers, body = opener.requests[0]
-        self.assertEqual((method, url, body), ("POST", "http://127.0.0.1:19400/v1/sessions", {"task": "leon-532"}))
+        self.assertEqual((method, url, body), ("POST", "http://127.0.0.1:19400/v1/sessions",
+                                               {"task": "leon-532", "reconnect": True}))
         self.assertEqual(headers["Authorization"], "Bearer secret")
 
         # Hermes closing its session only releases it: the box keeps the Chrome and its profile.
@@ -230,7 +231,7 @@ class WakeTests(unittest.TestCase):
         self.assertIn("A repair has been requested", str(raised.exception))
         self.assertTrue(os.path.exists(os.path.join(shared, "repair-request.json")))
 
-    def test_the_waker_calls_grokbot_admin_at_most_once_a_minute_unless_forced(self):
+    def test_the_waker_calls_grokbot_admin_at_most_once_every_fifteen_seconds_unless_forced(self):
         with patch.dict(os.environ, {"GROK_BOX_WAKE_TOKEN": "wake", "GROK_BOX_WAKE_URL": "https://admin.example/sandbox/ensure"}):
             config = plugin.Config()
         now = [1000.0]
@@ -239,9 +240,10 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(waker.wake(), "SAND_BOX_RUN_STATE_RUNNING")
         method, url, headers, _ = opener.requests[0]
         self.assertEqual((method, url, headers["Authorization"]), ("POST", "https://admin.example/sandbox/ensure", "Bearer wake"))
+        self.assertEqual(headers["User-agent"], "hermes-grok-box-browser/1.1")
         self.assertIsNone(waker.wake())
         self.assertEqual(waker.wake(force=True), "SAND_BOX_RUN_STATE_RUNNING")
-        now[0] += 61
+        now[0] += 15
         self.assertEqual(waker.wake(), "SAND_BOX_RUN_STATE_RUNNING")
         self.assertIsNone(waker.wake(force=True))  # a failed call never raises
         with patch.dict(os.environ, {"GROK_BOX_WAKE_TOKEN": "", "GROK_BOX_WAKE_TOKEN_FILE": "/nonexistent"}):
@@ -266,7 +268,7 @@ class WakeTests(unittest.TestCase):
         self.assertIsNone(plugin.keepalive_once(forwarder, waker, 1000.0))
         forwarder.last_activity = 900.0
         self.assertEqual(plugin.keepalive_once(forwarder, waker, 1000.0), "SAND_BOX_RUN_STATE_RUNNING")
-        self.assertEqual(waker.calls, [True])
+        self.assertEqual(waker.calls, [False])
         self.assertIsNone(plugin.keepalive_once(forwarder, waker, 1300.0))
 
 
@@ -295,13 +297,16 @@ class ForwarderTests(unittest.TestCase):
         free.bind(("127.0.0.1", 0))
         local = free.getsockname()[1]
         free.close()
-        forwarder = plugin.Forwarder(local, lambda: [sys.executable, "-c", relay, "127.0.0.1", str(port)])
+        wake_calls = []
+        forwarder = plugin.Forwarder(local, lambda: [sys.executable, "-c", relay, "127.0.0.1", str(port)],
+                                     wake=lambda: wake_calls.append(True))
         forwarder.ensure()
         forwarder.ensure()
         try:
             client = socket.create_connection(("127.0.0.1", local), timeout=10)
             client.sendall(b"cdp")
             self.assertEqual(client.recv(1024), b"CDP")
+            self.assertEqual(wake_calls, [True])
             client.close()
             # A second copy of the plugin (before a reload's restart) leaves the port to the first.
             other = plugin.Forwarder(local, lambda: [])

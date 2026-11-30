@@ -22,6 +22,8 @@ Hermes posts each waiting card once, as a message of its own with buttons:
 
 Only Leon's clicks count. Anyone else is told so, privately.
 
+**In Zami**, which reads Slack through Beeper's bridge, a card arrives as text: the bridge turns link buttons into links and names the other buttons with "Use the Slack app to click buttons". So a 1Password request can be approved there too: [zami-plugin-leon](https://github.com/leonsilicon/zami-plugin-leon) draws its two links as buttons and opens the first straight in the 1Password app. The other cards still need Slack for their buttons. The expiry time after `|` in Slack's date token is Toronto time, because that is what such a client shows.
+
 ## What it covers
 
 | Card                                                    | In Slack                                                            |
@@ -47,7 +49,7 @@ The answers go through the Grok Bot API as the desktop app sends them for bots o
 - **Polling.** A loop in the gateway asks [grokbot-admin](../../../packages/ai/leonsilicon/services/grok-bot-roster/README.md#cards) for the waiting cards, and for the state of the ones it has on screen: every 4 s while a bot works or a card waits, and for 10 minutes after Hermes calls `grok_bot_send`; every 20 s otherwise. grokbot-admin reads the transcript of each bot that worked in the last half hour.
 - **Once each.** `$HERMES_HOME/plugin-data/grok-bot-cards/state.json` records each card's message, so a restart doesn't post it again. A closed card's record goes after a day. A card more than 12 hours old when first seen isn't posted.
 - **The policy** ([`policy.ts`](policy.ts)) decides what to post and builds every message and form. A bot's text is escaped, so it can't mention anyone or make a link. [`__init__.py`](__init__.py) does the polling, the Slack calls and the storage.
-- **The form's deadline.** Slack closes a form that isn't answered within 3 s. Grok Bot usually answers within one. If it takes longer, the form closes and the answer finishes in the background; if Grok Bot then refuses it, Leon is told privately and the card stays open. When Grok Bot is slow to take an answer (it can be, for a secret, while its cloud computer wakes up), Leon is told that too, and the card closes by itself once Grok Bot has it.
+- **The form's deadline.** Slack closes a form that isn't answered within 3 s. Grok Bot usually answers within one. If it takes longer, the form closes and the answer finishes in the background; if Grok Bot then refuses it, Leon is told privately and the card stays open. When Grok Bot is slow to take an answer (it can be, for a secret, while its cloud computer wakes up), Leon is told that too, and the card closes by itself once Grok Bot has it. These notes show only to Leon, in the card's channel.
 
 ## Settings
 

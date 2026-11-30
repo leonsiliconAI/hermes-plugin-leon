@@ -51,7 +51,8 @@ NUDGE_SECONDS = 600.0
 #: Slack closes a modal's submit after 3 s without an answer, so the modal waits this long for Grok
 #: Bot before it closes and the answer finishes in the background.
 SUBMIT_WAIT = 2.3
-REQUEST_TIMEOUT = 25.0
+#: grokbot-admin may wake the cloud computer, wait for Grok Bot and then watch the card: ~35 s.
+REQUEST_TIMEOUT = 40.0
 
 _SERVICE_ATTR = "_leon_grok_bot_cards"
 _WIRED_ATTR = "_leon_grok_bot_cards_wired"
@@ -358,11 +359,13 @@ class Cards:
         except Exception as exc:
             logger.warning("grok-bot-cards: could not close a card in %s (%s)", record.get("channel"), exc)
 
-    async def _tell(self, body: dict[str, Any], text: str) -> None:
-        """A note only the person who clicked sees."""
+    async def _tell(self, body: dict[str, Any], text: str, key: str = "") -> None:
+        """A note only the person who clicked sees: in the card's channel, which a submitted form
+        doesn't name, so it comes from the card's record."""
         user = str(((body or {}).get("user") or {}).get("id") or "")
         channel = str((((body or {}).get("channel") or {}).get("id")
-                       or ((body or {}).get("container") or {}).get("channel_id") or ""))
+                       or ((body or {}).get("container") or {}).get("channel_id")
+                       or (self.state.cards.get(key) or {}).get("channel") or ""))
         client = self._client(str(((body or {}).get("team") or {}).get("id") or ""))
         if not user or client is None:
             return
@@ -382,13 +385,13 @@ class Cards:
                       result: dict[str, Any], body: dict[str, Any]) -> None:
         """What Leon sees after Grok Bot took, or refused, his answer."""
         if not result.get("ok"):
-            await self._tell(body, f"Grok Bot didn't take that: {str(result.get('error') or 'no reason given')[:500]}")
+            await self._tell(body, f"Grok Bot didn't take that: {str(result.get('error') or 'no reason given')[:500]}", key)
         elif result.get("done", True):
             card = await self._card(key)
             outcome = await acall(__file__, "answeredOutcome", card, option, bool(values))
             await self._close(key, str(result.get("outcome") or outcome))
         elif result.get("note"):
-            await self._tell(body, str(result["note"])[:500])
+            await self._tell(body, str(result["note"])[:500], key)
         self.nudge()
 
     async def on_action(self, ack, body, action) -> None:

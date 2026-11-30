@@ -257,6 +257,22 @@ class CardTests(unittest.IsolatedAsyncioTestCase):
         ack.assert_awaited_once_with()
         self.assertEqual(service.state.cards[KEY]["state"], "done")
 
+    async def test_a_note_after_the_form_closed_goes_to_the_cards_channel(self):
+        admin = Admin([secret_card()], delay=0.2, answer={
+            "ok": True, "done": False, "note": "Grok Bot is slow to take that."})
+        service = self.service(admin)
+        await service.poll()
+        with patch.object(plugin, "SUBMIT_WAIT", 0.05):
+            # A submitted form names no channel: the note goes where the card is.
+            await service.on_submit(AsyncMock(), {"user": {"id": LEON}, "team": {"id": TEAM}}, {
+                "private_metadata": json.dumps({"k": KEY, "f": ["value"]}),
+                "state": {"values": {"f0": {"v": {"value": SECRET}}}}})
+        told = self.client.chat_postEphemeral.await_args.kwargs
+        self.assertEqual((told["channel"], told["user"]), (CHANNEL, LEON))
+        self.assertIn("slow to take that", told["text"])
+        self.assertEqual(service.state.cards[KEY]["state"], "pending")
+        self.assertEqual(self.client.chat_postMessage.await_count, 1)  # the card itself, no DM
+
     async def test_a_link_button_only_needs_its_ack(self):
         admin = Admin([card(type="credential-request", options=[],
                             links=[{"label": "Approve in 1Password", "url": "https://grokbot-admin.test/1password#l=x"}])])

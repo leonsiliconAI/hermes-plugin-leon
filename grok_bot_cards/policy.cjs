@@ -11,6 +11,12 @@ const BUTTON_LIMIT = 75;
 const MAX_AGE_MS = 432e5;
 /** A closed card's record is kept this long, so a late poll can't post it again. */
 const KEEP_DONE_MS = 864e5;
+const TORONTO_TIME = new Intl.DateTimeFormat("en-CA", {
+	timeZone: "America/Toronto",
+	hour: "numeric",
+	minute: "2-digit",
+	hour12: true
+});
 const clip = (text, limit) => Array.from(text).length > limit ? `${Array.from(text).slice(0, limit - 1).join("")}…` : text;
 /** Slack reads `<…>` as a mention or link, so a bot's text never keeps its own. */
 const escape = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -84,7 +90,7 @@ function pendingMessage(card, owner) {
 	if (card.fields?.some((field) => field.secret)) notes.push("What you type goes straight to Grok Bot: it isn't posted, logged, or shown to Hermes.");
 	if (card.expires_at) {
 		const seconds = Math.floor(card.expires_at / 1e3);
-		notes.push(`Expires <!date^${seconds}^{time}|${new Date(card.expires_at).toISOString().slice(11, 16)} UTC>`);
+		notes.push(`Expires <!date^${seconds}^{time}|${TORONTO_TIME.format(card.expires_at)} Toronto time>`);
 	}
 	if (notes.length) blocks.push({
 		type: "context",

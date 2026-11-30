@@ -78,6 +78,13 @@ export const MAX_AGE_MS = 12 * 3_600_000;
 /** A closed card's record is kept this long, so a late poll can't post it again. */
 export const KEEP_DONE_MS = 24 * 3_600_000;
 
+const TORONTO_TIME = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Toronto",
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+
 const clip = (text: string, limit: number) =>
   Array.from(text).length > limit
     ? `${Array.from(text)
@@ -163,8 +170,10 @@ export function pendingMessage(card: Card, owner: string): Message {
     );
   if (card.expires_at) {
     const seconds = Math.floor(card.expires_at / 1000);
+    // Slack shows the time in the reader's own zone. A Matrix client behind Beeper's bridge (Zami)
+    // gets the text after the bar, so that is Leon's time, not UTC.
     notes.push(
-      `Expires <!date^${seconds}^{time}|${new Date(card.expires_at).toISOString().slice(11, 16)} UTC>`,
+      `Expires <!date^${seconds}^{time}|${TORONTO_TIME.format(card.expires_at)} Toronto time>`,
     );
   }
   if (notes.length)

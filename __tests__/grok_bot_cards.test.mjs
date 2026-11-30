@@ -151,7 +151,13 @@ test("a 1Password request shows its links first and when it expires", () => {
       ["Approve in a browser", "https://cursor.com/bot/1password/approve#a=b", undefined],
     ],
   );
-  assert.match(text(post), new RegExp(`Expires <!date\\^${(NOW + 600_000) / 1000}\\^\\{time\\}`));
+  // Slack draws the time in the reader's zone; Zami, behind Beeper's bridge, gets Toronto's.
+  assert.match(
+    text(post),
+    new RegExp(
+      `Expires <!date\\^${(NOW + 600_000) / 1000}\\^\\{time\\}\\|7:10 a\\.m\\. Toronto time>`,
+    ),
+  );
   assert.deepEqual(policy.readAction("grok_bot_card_link_0", "agent-1/t1s1"), {
     kind: "link",
     key: "agent-1/t1s1",

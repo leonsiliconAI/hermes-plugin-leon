@@ -22,7 +22,7 @@ browser tools ─▶ provider grok-box ─▶ 127.0.0.1:19400 ─ tailscale nc �
 
 ## Sign in to a new site
 
-Hermes asks Grok Bot with `grok_bot_send`, which has the primary Grok Bot create a new task bot for the request (never a sign-in in the primary bot's own chat). The task bot opens the exact sign-in page and uses Vault or the existing 1Password connection. Approve the 1Password request in its secure card when required. After the task bot verifies sign-in, start a fresh broker profile to pick up the shared session. Profiles that already copied the cookie seed keep their own sign-in state. The requesting agent operates the task browser.
+Hermes asks Grok Bot with `grok_bot_send`, which has the primary Grok Bot create a new task bot for the request (never a sign-in in the primary bot's own chat). The task bot opens the exact sign-in page and uses Vault or the existing 1Password connection. When 1Password asks for approval, the request shows up in Slack with a button that opens it in 1Password ([grok-bot-cards](../grok_bot_cards/README.md)). After the task bot verifies sign-in, start a fresh broker profile to pick up the shared session. Profiles that already copied the cookie seed keep their own sign-in state. The requesting agent operates the task browser.
 
 ## Security
 

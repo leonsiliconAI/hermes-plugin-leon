@@ -1,6 +1,7 @@
 export { disabledEnv, pluginDirectory, pluginName } from "#plugin";
 export * as autolinear from "#features/autolinear";
 export * as dropboxTaskMemory from "#features/dropbox_task_memory";
+export * as grokBotCards from "#features/grok_bot_cards";
 export * as grokBoxBrowser from "#features/grok_box_browser";
 export * as hermes22muse from "#features/hermes22muse";
 export * as slackAlwaysReact from "#features/slack_always_react";

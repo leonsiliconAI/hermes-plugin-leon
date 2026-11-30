@@ -6,20 +6,21 @@ Hermes plugin `leon`: every part of Leon's Hermes setup except [autodeploy](../h
 
 Each feature is a folder here, with its own README, `__init__.py` and `policy.ts`:
 
-| Feature                                                    | Does                                                                                                 |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| [agent-threads](agent_threads/README.md)                   | Opens dedicated Slack conversations for agent handoffs and relays Codex replies through Silicon Dot  |
-| [autolinear](autolinear/README.md)                         | Gives each of Leon's Slack messages in his Hermes DM or a project channel a Linear issue and channel |
-| [dropbox-task-memory](dropbox_task_memory/README.md)       | Reads and saves Hermes's per-issue notes in Dropbox `/Agents/Memory`                                 |
-| [grok-box-browser](grok_box_browser/README.md)             | A Chrome per Linear task in the Grok box, behind Hermes's browser tools (`grok-box` provider)        |
-| [hermes22muse](hermes22muse/README.md)                     | Muse side chats, the Task progress message, and the Muse app tools                                   |
-| [slack-always-react](slack_always_react/README.md)         | 👀 → ✅/❌ on every Slack message Hermes processes                                                   |
-| [slack-as-leon-guard](slack_as_leon_guard/README.md)       | Ignores Hermes's own posts as Leon and labels agents' reports                                        |
-| [slack-auto-join](slack_auto_join/README.md)               | Keeps Hermes in every Slack channel                                                                  |
-| [slack-flat-replies](slack_flat_replies/README.md)         | Answers top-level Slack messages in the channel, not a thread                                        |
-| [slack-lost-turns](slack_lost_turns/README.md)             | Keeps a Slack conversation going when Hermes restarts in the middle of one of its turns              |
-| [slack-own-thread-reply](slack_own_thread_reply/README.md) | `slack_reply_own_thread`, for threads Hermes's own bot started                                       |
-| [slack22orca](slack22orca/README.md)                       | Delegates Slack tasks to Orca and relays the answers                                                 |
+| Feature                                                    | Does                                                                                                  |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| [agent-threads](agent_threads/README.md)                   | Opens dedicated Slack conversations for agent handoffs and relays Codex replies through Silicon Dot   |
+| [autolinear](autolinear/README.md)                         | Gives each of Leon's Slack messages in his Hermes DM or a project channel a Linear issue and channel  |
+| [dropbox-task-memory](dropbox_task_memory/README.md)       | Reads and saves Hermes's per-issue notes in Dropbox `/Agents/Memory`                                  |
+| [grok-bot-cards](grok_bot_cards/README.md)                 | Shows Grok Bot's approvals, questions, secret forms and 1Password requests in Slack, and answers them |
+| [grok-box-browser](grok_box_browser/README.md)             | A Chrome per Linear task in the Grok box, behind Hermes's browser tools (`grok-box` provider)         |
+| [hermes22muse](hermes22muse/README.md)                     | Muse side chats, the Task progress message, and the Muse app tools                                    |
+| [slack-always-react](slack_always_react/README.md)         | 👀 → ✅/❌ on every Slack message Hermes processes                                                    |
+| [slack-as-leon-guard](slack_as_leon_guard/README.md)       | Ignores Hermes's own posts as Leon and labels agents' reports                                         |
+| [slack-auto-join](slack_auto_join/README.md)               | Keeps Hermes in every Slack channel                                                                   |
+| [slack-flat-replies](slack_flat_replies/README.md)         | Answers top-level Slack messages in the channel, not a thread                                         |
+| [slack-lost-turns](slack_lost_turns/README.md)             | Keeps a Slack conversation going when Hermes restarts in the middle of one of its turns               |
+| [slack-own-thread-reply](slack_own_thread_reply/README.md) | `slack_reply_own_thread`, for threads Hermes's own bot started                                        |
+| [slack22orca](slack22orca/README.md)                       | Delegates Slack tasks to Orca and relays the answers                                                  |
 
 A feature keeps everything it had as a plugin: its tools and toolsets, its `/orca` command, its `.env` keys, its log lines (`slack-auto-join: …`), and its data under `$HERMES_HOME` (`plugin-data/slack-auto-join/`, `hermes22muse/`, `slack22orca/`, `grok-box-browser/`). Only its version is gone: the plugin has one.
 
@@ -55,6 +56,7 @@ uv run --no-project --python 3.14 --with pygls==2.1.1 --with cryptography --with
   --rootdir=. --import-mode=importlib \
   apps/hermes-plugin-leon/__tests__/test_leon.py \
   apps/hermes-plugin-leon/__tests__/test_dropbox_task_memory.py \
+  apps/hermes-plugin-leon/__tests__/test_grok_bot_cards.py \
   apps/hermes-plugin-leon/__tests__/test_grok_box_browser.py \
   apps/hermes-plugin-leon/__tests__/test_slack22orca.py \
   apps/hermes-plugin-leon/__tests__/test_hermes22muse.py

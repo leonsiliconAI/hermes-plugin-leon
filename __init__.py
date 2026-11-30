@@ -33,6 +33,7 @@ FEATURES = (
     "agent_threads",
     "autolinear",
     "dropbox_task_memory",
+    "grok_bot_cards",
     "grok_box_browser",
     "hermes22muse",
     "slack_always_react",

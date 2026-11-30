@@ -47,7 +47,7 @@ The answers go through the Grok Bot API as the desktop app sends them for bots o
 - **Polling.** A loop in the gateway asks [grokbot-admin](../../../packages/ai/leonsilicon/services/grok-bot-roster/README.md#cards) for the waiting cards, and for the state of the ones it has on screen: every 4 s while a bot works or a card waits, and for 10 minutes after Hermes calls `grok_bot_send`; every 20 s otherwise. grokbot-admin reads the transcript of each bot that worked in the last half hour.
 - **Once each.** `$HERMES_HOME/plugin-data/grok-bot-cards/state.json` records each card's message, so a restart doesn't post it again. A closed card's record goes after a day. A card more than 12 hours old when first seen isn't posted.
 - **The policy** ([`policy.ts`](policy.ts)) decides what to post and builds every message and form. A bot's text is escaped, so it can't mention anyone or make a link. [`__init__.py`](__init__.py) does the polling, the Slack calls and the storage.
-- **The form's deadline.** Slack closes a form that isn't answered within 3 s. Grok Bot usually answers within one. If it takes longer, the form closes and the answer finishes in the background; if Grok Bot then refuses it, Leon is told privately and the card stays open.
+- **The form's deadline.** Slack closes a form that isn't answered within 3 s. Grok Bot usually answers within one. If it takes longer, the form closes and the answer finishes in the background; if Grok Bot then refuses it, Leon is told privately and the card stays open. When Grok Bot is slow to take an answer (it can be, for a secret, while its cloud computer wakes up), Leon is told that too, and the card closes by itself once Grok Bot has it.
 
 ## Settings
 

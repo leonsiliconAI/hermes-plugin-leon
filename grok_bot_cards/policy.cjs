@@ -88,10 +88,7 @@ function pendingMessage(card, owner) {
 	const notes = [];
 	if (card.unsupported) notes.push(escape(card.unsupported));
 	if (card.fields?.some((field) => field.secret)) notes.push("What you type goes straight to Grok Bot: it isn't posted, logged, or shown to Hermes.");
-	if (card.expires_at) {
-		const seconds = Math.floor(card.expires_at / 1e3);
-		notes.push(`Expires <!date^${seconds}^{time}|${TORONTO_TIME.format(card.expires_at)} Toronto time>`);
-	}
+	if (card.expires_at) notes.push(`Expires ${TORONTO_TIME.format(card.expires_at)} Toronto time`);
 	if (notes.length) blocks.push({
 		type: "context",
 		elements: [{

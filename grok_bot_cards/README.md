@@ -22,7 +22,7 @@ Hermes posts each waiting card once, as a message of its own with buttons:
 
 Only Leon's clicks count. Anyone else is told so, privately.
 
-**In Zami**, which reads Slack through Beeper's bridge, a card arrives as text: the bridge turns link buttons into links and names the other buttons with "Use the Slack app to click buttons". So a 1Password request can be approved there too: [zami-plugin-leon](https://github.com/leonsilicon/zami-plugin-leon) draws its two links as buttons and opens the first straight in the 1Password app. The other cards still need Slack for their buttons. The expiry time after `|` in Slack's date token is Toronto time, because that is what such a client shows.
+**In Zami**, which reads Slack through Beeper's bridge, a card arrives as text: the bridge turns link buttons into links and names the other buttons with "Use the Slack app to click buttons". So a 1Password request can be approved there too: [zami-plugin-leon](https://github.com/leonsilicon/zami-plugin-leon) draws its two links as buttons and opens the first straight in the 1Password app. The other cards still need Slack for their buttons. A card's expiry is written out in Toronto time rather than as Slack's date token, because the bridge draws that token itself, in UTC.
 
 ## What it covers
 

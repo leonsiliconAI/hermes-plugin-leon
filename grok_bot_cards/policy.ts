@@ -168,14 +168,10 @@ export function pendingMessage(card: Card, owner: string): Message {
     notes.push(
       "What you type goes straight to Grok Bot: it isn't posted, logged, or shown to Hermes.",
     );
-  if (card.expires_at) {
-    const seconds = Math.floor(card.expires_at / 1000);
-    // Slack shows the time in the reader's own zone. A Matrix client behind Beeper's bridge (Zami)
-    // gets the text after the bar, so that is Leon's time, not UTC.
-    notes.push(
-      `Expires <!date^${seconds}^{time}|${TORONTO_TIME.format(card.expires_at)} Toronto time>`,
-    );
-  }
+  if (card.expires_at)
+    // Plain text in Leon's time zone, not Slack's date token: Beeper's Slack bridge draws that
+    // token itself, in UTC, so Zami showed "15:13 UTC" for a request that ran out at 10:13.
+    notes.push(`Expires ${TORONTO_TIME.format(card.expires_at)} Toronto time`);
   if (notes.length)
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: notes.join(" · ") }] });
   return { text: `Grok Bot needs you: ${clip(card.title, 200)}`, blocks };

@@ -79,6 +79,8 @@ export function grokInstructions() {
     "The bot receives your reply as Leon's own message, without your name, so write it " +
     "as he would: in the first person, without calling him Leon. " +
     "Once you verify the task is finished, call grok_task_complete with this exact " +
-    "channel and Slack thread root to retire the task bot before posting your final summary."
+    "channel and Slack thread root before posting your final summary. The task bot stays " +
+    "until the issue is Done and this channel is archived, and is deleted then (Leon's rule, " +
+    "2026-11-30), so follow-ups here still reach it. Never delete it any other way."
   );
 }

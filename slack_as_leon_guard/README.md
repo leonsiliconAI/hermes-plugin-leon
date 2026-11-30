@@ -16,7 +16,7 @@ The messages stay in Slack, and Hermes's thread context still shows them (as Leo
 
 ## Delegated agents' posts
 
-Replies mirrored by `slack22grokbot` carry the third UUID group `4b22`. Hermes answers them in the original Slack thread so its replies go back to Grok. The turn prompt tells Hermes how to retire a finished task bot with `grok_task_complete`.
+Replies mirrored by `slack22grokbot` carry the third UUID group `4b22`. Hermes answers them in the original Slack thread so its replies go back to Grok. The turn prompt tells Hermes to call `grok_task_complete` once it has verified a task bot's result, and that the bot stays until the issue is Done and its channel is archived (Leon's rule, 2026-11-30).
 
 Grok bots and Codex sessions post reports and questions through the same server. Their markers use `b075` and `c0de`, respectively. Hermes receives those events with a note identifying the author of the report.
 

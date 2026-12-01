@@ -129,9 +129,6 @@ export function taskPrompt(inIssue: boolean, report: boolean, bot: string) {
       "goes to Leon. " +
       "When results come back, verify them and set the status based on what remains. " +
       "Keep device-only verification pending until it runs. ";
-  const reminder = report
-    ? ""
-    : " When you forget, Autolinear reminds you here. Answer it with the line.";
   return (
     issueScope +
     " " +
@@ -153,7 +150,6 @@ export function taskPrompt(inIssue: boolean, report: boolean, bot: string) {
     ". " +
     dispatch +
     "Set the issue status through Autolinear. Mentioning Leon only notifies him." +
-    reminder +
     " When Autolinear says a command didn't work, send a corrected line."
   );
 }

@@ -17,10 +17,11 @@
   },
   "settings": {
     "interactivity": {
-      "is_enabled": true
+      "is_enabled": true,
+      "request_url": "https://slack22grokbot.leonsilicon.ai/slack/interactivity"
     },
     "org_deploy_enabled": false,
-    "socket_mode_enabled": true,
+    "socket_mode_enabled": false,
     "token_rotation_enabled": false
   }
 }

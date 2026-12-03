@@ -5,8 +5,8 @@
 // Runs on Node 22+ or Bun with no dependencies. It listens on loopback only; `tailscale serve`
 // carries the tailnet port to it.
 
-import { spawn } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -17,6 +17,92 @@ export const VERSION = "1.1.0";
 const TASK = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SECRET_PATH = /^\/s\/([A-Za-z0-9_-]{24})(\/.*)?$/;
 const RECONNECT_PATH = /^\/r\/([A-Za-z0-9_-]{24})\/devtools\/browser\/current$/;
+const heartbeatEveryMs = 20_000;
+
+export function heartbeatSettings(home, brokerPath) {
+  try {
+    const config = JSON.parse(fs.readFileSync(path.join(home, "heartbeat.json"), "utf8"));
+    const url = new URL(config.url);
+    const release = config.release;
+    const hash = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    if (
+      url.protocol !== "https:" ||
+      url.pathname !== "/box/health" ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      typeof config.token !== "string" ||
+      !config.token ||
+      !/^[a-f0-9]{40}$/.test(release.commit) ||
+      release.upSha256 !== hash(path.join(path.dirname(brokerPath), "up.sh")) ||
+      release.brokerSha256 !== hash(brokerPath)
+    )
+      return null;
+    return {
+      url: url.href,
+      token: config.token,
+      release,
+      ...(config.installation ? { installation: config.installation } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function heartbeatTailnetState(status) {
+  if (status?.BackendState === "Running" && status.Self?.Online === true) return "online";
+  if (status?.BackendState === "NeedsLogin") return "offline";
+  return "unknown";
+}
+
+function tailnetProof(home) {
+  return new Promise((resolve) => {
+    const tailnet = path.join(home, "tailscale");
+    execFile(
+      path.join(tailnet, "bin", "tailscale"),
+      [`--socket=${path.join(tailnet, "tailscaled.sock")}`, "status", "--json", "--peers=false"],
+      { timeout: 2_000, maxBuffer: 1_048_576 },
+      (error, stdout) => {
+        // Tailscale can exit nonzero while returning the explicit NeedsLogin state.
+        if (error && (error.killed || error.signal || typeof error.code !== "number")) {
+          resolve("unknown");
+          return;
+        }
+        try {
+          resolve(heartbeatTailnetState(JSON.parse(stdout)));
+        } catch {
+          resolve("unknown");
+        }
+      },
+    );
+  });
+}
+
+export async function heartbeatResult(config, brokerHealthy, tailnet, send = fetch) {
+  const response = await send(config.url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      release: config.release,
+      brokerHealthy,
+      tailnet,
+      ...(config.installation ? { installation: config.installation, sampledAt: Date.now() } : {}),
+    }),
+    signal: AbortSignal.timeout(5_000),
+    redirect: "error",
+  });
+  await response.body?.cancel();
+  return response.status === 204 ? "accepted" : response.status === 410 ? "retired" : "refused";
+}
+
+export async function sendHeartbeat(config, brokerHealthy, tailnet, send = fetch) {
+  return (await heartbeatResult(config, brokerHealthy, tailnet, send)) === "accepted";
+}
+
+export function heartbeatDelay(failures) {
+  return Math.min(15 * 60_000, heartbeatEveryMs * 2 ** Math.min(6, failures));
+}
 
 export function settings(env = process.env) {
   const home = env.GBB_HOME || "/workspace/hermes-browsers";
@@ -650,16 +736,45 @@ export function createBroker(config, deps = {}) {
 async function main() {
   const config = settings();
   const broker = createBroker(config);
+  const heartbeat = heartbeatSettings(config.home, path.resolve(process.argv[1]));
+  let pulseTimer;
+  let stopping = false;
+  let failures = 0;
+  async function pulse() {
+    try {
+      const tailnet = await tailnetProof(config.home);
+      if (!broker.server.listening) return;
+      const brokerHealthy = await fetch(`http://127.0.0.1:${config.port}/health`, {
+        redirect: "error",
+        signal: AbortSignal.timeout(2_000),
+      })
+        .then(async (response) => response.ok && (await response.json()).ok === true)
+        .catch(() => false);
+      const result = await heartbeatResult(heartbeat, brokerHealthy, tailnet);
+      if (result === "retired") {
+        process.stderr.write("box heartbeat retired\n");
+        return;
+      }
+      failures = result === "accepted" ? 0 : failures + 1;
+      if (result === "refused") process.stderr.write("box heartbeat refused\n");
+    } catch {
+      failures++;
+      process.stderr.write("box heartbeat unavailable\n");
+    }
+    if (!stopping) pulseTimer = setTimeout(() => void pulse(), heartbeatDelay(failures)).unref();
+  }
   const janitor = setInterval(() => broker.sweep(), 60_000);
   const shutdown = () => {
+    stopping = true;
     clearInterval(janitor);
+    clearTimeout(pulseTimer);
     broker.server.close();
     void broker.stopAll().finally(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-  broker.server.listen(config.port, "127.0.0.1", () =>
+  broker.server.listen(config.port, "127.0.0.1", () => {
     process.stdout.write(
       JSON.stringify({
         level: "info",
@@ -667,8 +782,9 @@ async function main() {
         port: config.port,
         version: VERSION,
       }) + "\n",
-    ),
-  );
+    );
+    if (heartbeat) void pulse();
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)

@@ -49,13 +49,19 @@ interface RepairStatus {
   failures?: number;
   result?: string | null;
   detail?: string | null;
+  unavailable?: boolean;
 }
 
 /**
  * What Hermes is told when the box can't be reached. The plugin has asked slack22grokbot for a
  * repair, which a Grok bot runs in the box; `status` is the relay's last word on repairs.
  */
-export function unreachableMessage(detail: string, status: RepairStatus | null, nowMs: number) {
+export function unreachableMessage(
+  detail: string,
+  status: RepairStatus | null,
+  nowMs: number,
+  workerRepair = false,
+) {
   const lead = `The Grok box browser is unreachable (${detail}). The Grok Bot cloud computer may have restarted.`;
   if ((status?.failures ?? 0) >= 2)
     return (
@@ -63,12 +69,18 @@ export function unreachableMessage(detail: string, status: RepairStatus | null, 
       'Leon the Grok box browser needs him (grok-box-browser README, "After the box restarts"). ' +
       "Use another way to do the browser work for now."
     );
+  if (workerRepair && status?.unavailable)
+    return lead + " The repair service could not confirm a request. Try the browser again later.";
   const minutes = status?.repairAt ? Math.round((nowMs - status.repairAt) / 60_000) : null;
   const sent =
     status?.result === "sent" && minutes !== null && minutes < 15
       ? ` A Grok bot was asked to restart it ${minutes} minute(s) ago.`
       : status?.result === "skipped" && status.detail
         ? ` The last repair couldn't be sent (${status.detail}); it is retried every few minutes.`
-        : " A repair has been requested; the next message to any Grok bot, or the relay within a minute, sends it.";
+        : workerRepair
+          ? (status?.result === "ok" || status?.result === "failed") && status.detail
+            ? ` ${status.detail}`
+            : " A repair has been requested."
+          : " A repair has been requested; the next message to any Grok bot, or the relay within a minute, sends it.";
   return `${lead}${sent} Try the browser again in about five minutes, and do other work meanwhile.`;
 }

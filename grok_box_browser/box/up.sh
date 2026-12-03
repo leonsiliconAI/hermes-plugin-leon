@@ -16,6 +16,37 @@ here=$(cd "$(dirname "$0")" && pwd)
 umask 077
 mkdir -p "$home" "$ts_dir/state" "$logs" "$home/profiles"
 [ -e "$home/.created" ] || date -u +%FT%TZ > "$home/.created"
+reconfigure=
+if [ "$#" -gt 0 ]; then
+  reconfigure=$(python3 - "$home" "$1" <<'PY'
+import json
+import os
+import pathlib
+import sys
+import tempfile
+
+home = pathlib.Path(sys.argv[1])
+changed = False
+try:
+    result = json.loads(pathlib.Path(sys.argv[2]).read_bytes())
+    for name, value in (("token", result["brokerToken"]), ("heartbeat.json", json.dumps(result["heartbeat"])),
+                        ("tailscale-authkey", result.get("joinKey"))):
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value or len(value) > 8192 or "\n" in value or "\0" in value:
+            raise ValueError
+        file = home / name
+        if not file.is_file() or file.read_text() != value:
+            with tempfile.NamedTemporaryFile(dir=home, delete=False) as temp:
+                temp.write(value.encode())
+            os.replace(temp.name, file)
+            changed = changed or name != "tailscale-authkey"
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit("broker enrollment could not be installed")
+print("changed" if changed else "")
+PY
+)
+fi
 [ -s "$home/token" ] || { echo "missing $home/token (the broker's bearer token)" >&2; exit 1; }
 
 # Tailscale, from pkgs.tailscale.com with its published sha256.
@@ -49,18 +80,41 @@ if [ "$(state)" != Running ]; then
   # The first run joins with the one-time key in tailscale-authkey; after that the login lives in state/.
   key=$home/tailscale-authkey
   if [ -s "$key" ]; then
-    ts up --auth-key="file:$key" --hostname="$hostname" --advertise-tags=tag:grok-box \
-      --accept-dns=false --accept-routes=false --timeout=60s
-    rm -f "$key"
+    join=(up --auth-key="file:$key" --hostname="$hostname" --advertise-tags=tag:grok-box
+      --accept-dns=false --accept-routes=false --timeout=60s)
+    if [ "$#" -eq 0 ]; then
+      ts "${join[@]}"
+      rm -f "$key"
+    else
+      ts "${join[@]}" >/dev/null 2>&1 || echo "tailscale join failed"
+    fi
   else
-    ts up --hostname="$hostname" --accept-dns=false --accept-routes=false --timeout=30s || true
+    if [ "$#" -eq 0 ]; then
+      ts up --hostname="$hostname" --accept-dns=false --accept-routes=false --timeout=30s || true
+    else
+      ts up --hostname="$hostname" --accept-dns=false --accept-routes=false --timeout=30s >/dev/null 2>&1 || true
+    fi
   fi
 fi
-ts serve --bg --tcp="$port" "tcp://127.0.0.1:$port" >/dev/null
+
+if [ "$#" -eq 0 ]; then
+  ts serve --bg --tcp="$port" "tcp://127.0.0.1:$port" >/dev/null
+else
+  rm -f "$home/tailscale-authkey"
+  # Let the enrolled broker report NeedsLogin while the tailnet port is unavailable.
+  ts serve --bg --tcp="$port" "tcp://127.0.0.1:$port" >/dev/null 2>&1 || echo "tailscale serve unavailable"
+fi
 
 # The broker, on Node 22+ (it needs the built-in WebSocket client) or Bun.
 runtime=bun
 if command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ]; then runtime=node; fi
+if [ -n "$reconfigure" ] && running "$home/broker.pid"; then
+  pid=$(cat "$home/broker.pid")
+  if [ -r "/proc/$pid/cmdline" ] && tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$here/broker.mjs"; then
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 25); do running "$home/broker.pid" || break; sleep 0.2; done
+  fi
+fi
 if ! curl -fsS -m 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
   GBB_HOME=$home GBB_PORT=$port nohup "$runtime" "$here/broker.mjs" >>"$logs/broker.log" 2>&1 &
   echo $! > "$home/broker.pid"

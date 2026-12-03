@@ -49,46 +49,39 @@ In the policy file:
 ]
 ```
 
-Then create a one-time, pre-approved auth key tagged `tag:grok-box`.
+The [repair Worker](../../../packages/ai/leonsilicon/services/grok-box-repair/README.md) can create a one-time, pre-approved auth key tagged `tag:grok-box` after it verifies the box is off the tailnet or unregistered.
 
 ### The Grok box
 
-Ask a Grok bot to run, in its own terminal, with `<commit>` the leon mirror commit and the two checksums from `shasum -a 256 box/*`:
+The repair Worker sends a setup command pinned to the approved leon mirror commit and SHA-256 hashes of `box/up.sh` and `box/broker.mjs`. The command verifies both files, redeems its one-use enrollment grant over HTTPS and installs the credentials in mode-600 files. `up.sh` installs pinned Tailscale, joins as `grok-box` when given a one-time key, removes the key file, publishes TCP port 9400 with `tailscale serve` and starts the broker. Profiles, Tailscale state and logs live under `/workspace/hermes-browsers`.
 
-```sh
-mkdir -p /workspace/hermes-browsers/box && cd /workspace/hermes-browsers/box
-base=https://raw.githubusercontent.com/leonsiliconAI/hermes-plugin-leon/<commit>/grok_box_browser/box
-curl -fsSLO "$base/up.sh" && curl -fsSLO "$base/broker.mjs"
-printf '%s  up.sh\n%s  broker.mjs\n' <up.sh sha256> <broker.mjs sha256> | sha256sum -c -
-(umask 077; printf %s '<token>' > ../token; printf %s '<tskey-auth-…>' > ../tailscale-authkey)
-bash up.sh
-```
+The broker independently checks the two script hashes when it starts. It posts a heartbeat immediately and every 20 seconds to the repair Worker while the process is running. The heartbeat carries only the release proof, local broker health and Tailscale connection state.
 
-`up.sh` installs Tailscale 1.104.7 (sha256-checked), joins as `grok-box` with the one-time key and deletes it, publishes port 9400 with `tailscale serve`, starts the broker and prints a summary without secrets. Everything lives in `/workspace/hermes-browsers`: profiles, Tailscale state, logs.
+**When Grok Bot pauses the box**, the plugin can wake it before opening a session and while a DevTools connection is actively in use. After a failed browser call, the plugin sends its current local health result to the Worker. The Worker wakes the sandbox, gives it up to 30 seconds for a fresh heartbeat and checks again before sending setup. Browser sessions retain their own tailnet forwarder.
 
-**When Grok Bot pauses the box**, the plugin wakes it through grokbot-admin's `/sandbox/ensure`. It checks before opening a session and before forwarding a connection, including a DevTools connection to a cached session. A keepalive runs every 10 seconds while there has been browser traffic in the last five minutes. Normal wake calls are spaced by at least 15 seconds. When the broker doesn't answer, the plugin also tries a wake and waits for the broker before asking for a repair.
-
-**After the box restarts** (it does so without notice), [slack22grokbot](../../beeperd/internal/grokrelay/README.md#grok-box-upkeep) sets it up again: it puts the setup before the next message Hermes sends any Grok bot, or, when Hermes's browser finds the box down, sends it to `Grok Bot` on its own within a minute. If two repairs in a row fail, Hermes is told to ask Leon; then run the setup above by hand.
+**After the box restarts**, the Worker can prefix setup to an outgoing Grok task or request setup from the idle primary `Grok Bot` within its send budget. It checks the broker again five minutes after a confirmed repair send. After two failed verifications, Hermes asks Leon to investigate and uses another browser path for the current work.
 
 ### Hermes
 
 Set in the Hermes profile's environment (Hermes Cloud's Keys page):
 
-| Key                                                              | Value                                                                                                                                                                                                                                                            |
-| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GROK_BOX_BROWSER_TOKEN`                                         | The broker's token                                                                                                                                                                                                                                               |
-| `GROK_BOX_BROWSER_HOST`                                          | The box's tailnet name or address (default `grok-box`)                                                                                                                                                                                                           |
-| `GROK_BOX_BROWSER_PORT`                                          | The box's tailnet port (default `9400`)                                                                                                                                                                                                                          |
-| `GROK_BOX_BROWSER_LOCAL_PORT`                                    | The loopback forwarder's port on Hermes Cloud (default `19400`)                                                                                                                                                                                                  |
-| `GROK_BOX_TAILSCALE`                                             | Default `$HERMES_HOME/orca-device/tailscale/bin/tailscale`                                                                                                                                                                                                       |
-| `GROK_BOX_TAILSCALE_SOCKET`                                      | Default `$HERMES_HOME/orca-device/tailscale/tailscaled.sock`                                                                                                                                                                                                     |
-| `LINEAR_API_KEY`                                                 | Already set; used to find done and canceled tasks                                                                                                                                                                                                                |
-| `GROK_BOX_TS_OAUTH_CLIENT_ID`, `GROK_BOX_TS_OAUTH_CLIENT_SECRET` | A Tailscale OAuth client that can only create `tag:grok-box` auth keys, for slack22grokbot's repairs                                                                                                                                                             |
-| `GROK_BOX_SHARED_DIR`                                            | Where the plugin leaves repair requests for slack22grokbot (default `$HERMES_HOME/grok-box-browser`)                                                                                                                                                             |
-| `GROK_BOX_WAKE_TOKEN`                                            | grokbot-admin's bearer token, for waking the box. Unset, the plugin reads `GROK_BOT_ROSTER_MCP_TOKEN` from slack22grokbot's `$HERMES_HOME/beeperd/slack22grokbot/slack22grokbot.env` (beeperd's, since 2026-11-26), or the file `GROK_BOX_WAKE_TOKEN_FILE` names |
-| `GROK_BOX_WAKE_URL`                                              | Default `https://grokbot-admin.leonsilicon.ai/sandbox/ensure`                                                                                                                                                                                                    |
+| Key                           | Value                                                               |
+| ----------------------------- | ------------------------------------------------------------------- |
+| `GROK_BOX_BROWSER_TOKEN`      | The broker's token                                                  |
+| `GROK_BOX_BROWSER_HOST`       | The box's tailnet name or address (default `grok-box`)              |
+| `GROK_BOX_BROWSER_PORT`       | The box's tailnet port (default `9400`)                             |
+| `GROK_BOX_BROWSER_LOCAL_PORT` | The loopback forwarder's port on Hermes Cloud (default `19400`)     |
+| `GROK_BOX_TAILSCALE`          | Default `$HERMES_HOME/orca-device/tailscale/bin/tailscale`          |
+| `GROK_BOX_TAILSCALE_SOCKET`   | Default `$HERMES_HOME/orca-device/tailscale/tailscaled.sock`        |
+| `LINEAR_API_KEY`              | Already set; used to find done and canceled tasks                   |
+| `SLACK22GROKBOT_REPAIR_URL`   | HTTPS origin of the repair Worker or its full `/repair/request` URL |
+| `SLACK22GROKBOT_REPAIR_TOKEN` | Scoped repair request and status bearer                             |
+| `GROK_BOX_WAKE_TOKEN`         | Scoped roster bearer for the actively used browser's wake calls     |
+| `GROK_BOX_WAKE_URL`           | Default `https://grokbot-admin.leonsilicon.ai/sandbox/ensure`       |
 
 It comes with the [leon plugin](../README.md#install). Set `browser.cloud_provider: grok-box` in `config.yaml` and restart the gateway when it's idle. The log shows `grok-box-browser: provider grok-box registered`.
+
+For a rollback to the Go keeper, clear both Worker repair settings and set `GROK_BOX_SHARED_DIR` to the keeper's shared directory. The legacy roster token file lookup is available when the Worker repair settings are absent.
 
 ## Broker API
 

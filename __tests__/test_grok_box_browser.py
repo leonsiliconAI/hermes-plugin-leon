@@ -115,6 +115,20 @@ class PolicyTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_worker_outage_uses_its_verified_status_detail(self):
+        with patch.dict(os.environ, {
+            "BEEPER_REMOTE_MCP": "true",
+            "SLACK22GROKBOT_REPAIR_URL": "https://relay.example/repair/request",
+            "SLACK22GROKBOT_REPAIR_TOKEN": "repair-only",
+        }, clear=True):
+            config = plugin.Config()
+        browser_http = FakeOpener([urllib.error.URLError("refused"), {"ok": "truthy"}])
+        repair_http = FakeOpener([{"result": "failed", "failures": 1, "detail": "missing heartbeat"}])
+        broker = plugin.Broker(config, NoForwarder(), opener=browser_http, repair_opener=repair_http)
+        with self.assertRaisesRegex(RuntimeError, r"computer may have restarted\. missing heartbeat Try the browser"):
+            broker.request("POST", "/v1/sessions", {"task": "test"})
+        self.assertEqual(repair_http.requests[0][3]["callerProbe"], "unreachable")
+
     def test_a_turn_in_an_issue_channel_gets_that_issues_chrome(self):
         browser, opener = provider([{"task": "leon-532", "ws": "/s/abc/devtools/browser/x", "seeded": 2433}],
                                    GROK_BOX_BROWSER_LOCAL_PORT="19400")
@@ -142,7 +156,8 @@ class ProviderTests(unittest.TestCase):
         with gateway_session(platform="slack", chat_name="leon-1-x", chat_id="C1"):
             with self.assertRaises(RuntimeError) as raised:
                 browser.create_session("t")
-        self.assertIn("A repair has been requested", str(raised.exception))
+        self.assertIn("A repair has been requested; the next message to any Grok bot, or the relay within a minute, sends it.",
+                      str(raised.exception))
         with open(os.path.join(shared, "repair-request.json")) as handle:
             self.assertGreater(json.load(handle)["at"], 1_700_000_000_000)
 

@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .._bridge import call
@@ -48,6 +49,22 @@ def _hermes_home():
     return _env("HERMES_HOME", "/opt/data")
 
 
+def _repair_origin(value):
+    try:
+        url = urllib.parse.urlsplit(value)
+        if (url.scheme == "https" and url.hostname and url.username is None and url.password is None
+                and not url.query and not url.fragment and url.path in ("", "/", "/repair/request")):
+            return f"https://{url.netloc}"
+    except ValueError:
+        pass
+    return ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Config:
     def __init__(self):
         home = _hermes_home()
@@ -58,14 +75,19 @@ class Config:
         self.tailscale = _env("GROK_BOX_TAILSCALE", f"{home}/orca-device/tailscale/bin/tailscale")
         self.socket = _env("GROK_BOX_TAILSCALE_SOCKET", f"{home}/orca-device/tailscale/tailscaled.sock")
         self.linear_key = _env("LINEAR_API_KEY")
-        # Shared with slack22grokbot's keeper: repair-request.json from here, repair-status.json back.
-        self.shared = _env("GROK_BOX_SHARED_DIR", f"{home}/grok-box-browser")
+        self.remote_repair = _env("BEEPER_REMOTE_MCP").strip().lower() in ("1", "true", "yes", "on")
+        repair_url = _env("SLACK22GROKBOT_REPAIR_URL") if self.remote_repair else ""
+        self.repair_origin = _repair_origin(repair_url)
+        self.repair_token = _env("SLACK22GROKBOT_REPAIR_TOKEN") if self.remote_repair else ""
+        self.shared = "" if self.remote_repair else _env("GROK_BOX_SHARED_DIR", f"{home}/grok-box-browser")
         # grokbot-admin's /sandbox/ensure: wakes the Grok Bot cloud computer when Grok Bot paused it.
         self.wake_url = _env("GROK_BOX_WAKE_URL", "https://grokbot-admin.leonsilicon.ai/sandbox/ensure")
         # grokbot-admin's own bearer token, which slack22grokbot (in beeperd) already holds on this host.
-        self.wake_token = _env("GROK_BOX_WAKE_TOKEN") or _env_file_value(
-            _env("GROK_BOX_WAKE_TOKEN_FILE", f"{home}/beeperd/slack22grokbot/slack22grokbot.env"),
-            "GROK_BOT_ROSTER_MCP_TOKEN")
+        self.wake_token = "" if self.remote_repair else _env("GROK_BOX_WAKE_TOKEN")
+        if not self.wake_token and not self.remote_repair:
+            self.wake_token = _env_file_value(
+                _env("GROK_BOX_WAKE_TOKEN_FILE", f"{home}/beeperd/slack22grokbot/slack22grokbot.env"),
+                "GROK_BOT_ROSTER_MCP_TOKEN")
 
     def dial(self):
         return [self.tailscale, f"--socket={self.socket}", "nc", self.host, str(self.port)]
@@ -230,18 +252,23 @@ class Broker:
     # After a wake, how long to wait for the broker before asking for a repair.
     WAKE_WAIT = 45
 
-    def __init__(self, config, forwarder, opener=urllib.request.urlopen, waker=None, sleep=time.sleep):
+    def __init__(self, config, forwarder, opener=urllib.request.urlopen, waker=None, sleep=time.sleep,
+                 repair_opener=None):
         self.config = config
         self.forwarder = forwarder
         self.opener = opener
         self.waker = waker
         self.sleep = sleep
+        self.repair_opener = repair_opener or urllib.request.build_opener(_NoRedirect()).open
 
     def healthy(self):
         try:
             with self.opener(urllib.request.Request(f"http://127.0.0.1:{self.config.local_port}/health"),
                              timeout=5) as response:
-                return bool(json.loads(response.read() or b"{}").get("ok"))
+                body = json.loads(response.read() or b"{}")
+                if not self.config.remote_repair:
+                    return bool(body.get("ok"))
+                return isinstance(body, dict) and body.get("ok") is True
         except (urllib.error.URLError, OSError, ValueError):
             return False
 
@@ -249,8 +276,19 @@ class Broker:
         try:
             return self._request(method, path, body, timeout)
         except BoxUnreachable as exc:
+            if self.config.repair_origin and self.config.repair_token:
+                # The Worker owns the wake window. Send the immediate caller-side probe once.
+                probe_healthy = self.healthy()
+                if probe_healthy:
+                    try:
+                        return self._request(method, path, body, timeout)
+                    except BoxUnreachable:
+                        pass
+                status = self.request_repair("healthy" if probe_healthy else "unreachable")
+                raise RuntimeError(call(__file__, "unreachableMessage", exc.detail, status,
+                                        int(time.time() * 1000), True)) from None
             # Usually a pause: wake the box, wait for the broker, and try once more.
-            if self.waker is not None and self.waker.wake(force=True) is not None:
+            if not self.config.remote_repair and self.waker is not None and self.waker.wake(force=True) is not None:
                 waited = 0
                 while waited < self.WAKE_WAIT:
                     if self.healthy():
@@ -261,7 +299,7 @@ class Broker:
                     self.sleep(3)
                     waited += 3
             raise RuntimeError(call(__file__, "unreachableMessage", exc.detail, self.request_repair(),
-                                    int(time.time() * 1000))) from None
+                                    int(time.time() * 1000), self.config.remote_repair)) from None
 
     def _request(self, method, path, body, timeout):
         self.forwarder.ensure()
@@ -281,11 +319,32 @@ class Broker:
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise BoxUnreachable(str(getattr(exc, "reason", exc)) or type(exc).__name__) from None
 
-    def request_repair(self):
-        """Ask slack22grokbot to have a Grok bot rerun the box setup; returns its last repair status.
-
-        The relay (in Hermes's Beeper inbox, on this host) reads the request within a minute, and
-        also adds the setup to the next message any Grok bot gets while the box is down."""
+    def request_repair(self, caller_probe="unreachable"):
+        """Return Worker repair status, or use the explicitly configured rollback directory."""
+        if self.config.repair_origin and self.config.repair_token:
+            headers = {"Authorization": f"Bearer {self.config.repair_token}", "Content-Type": "application/json"}
+            body = json.dumps({"id": secrets.token_hex(16), "requestedAt": int(time.time() * 1000),
+                               "callerProbe": caller_probe}).encode()
+            request = urllib.request.Request(self.config.repair_origin + "/repair/request", data=body,
+                                             headers=headers, method="POST")
+            try:
+                return self._repair_status(request)
+            except urllib.error.HTTPError:
+                pass
+            except (OSError, ValueError):
+                # The response may have been lost after the Worker durably accepted the request.
+                try:
+                    return self._repair_status(request)
+                except (OSError, ValueError):
+                    pass
+            try:
+                return self._repair_status(urllib.request.Request(
+                    self.config.repair_origin + "/repair/status", headers=headers))
+            except (OSError, ValueError):
+                LOG.warning("grok-box-browser: Worker repair status unavailable")
+                return {"unavailable": True}
+        if not self.config.shared:
+            return {"unavailable": True}
         shared = self.config.shared
         temporary = os.path.join(shared, f"repair-request.{secrets.token_hex(8)}.tmp")
         try:
@@ -305,6 +364,16 @@ class Broker:
                 return json.load(handle)
         except (OSError, ValueError):
             return None
+
+    def _repair_status(self, request):
+        with self.repair_opener(request, timeout=5) as response:
+            body = response.read(4097)
+        if len(body) > 4096:
+            raise ValueError("Worker repair status too large")
+        result = json.loads(body)
+        if not isinstance(result, dict) or result.get("result") not in (None, "ok", "sent", "skipped", "failed"):
+            raise ValueError("Invalid Worker repair status")
+        return result
 
 
 def current_task(task_id):

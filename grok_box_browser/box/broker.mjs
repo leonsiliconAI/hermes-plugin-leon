@@ -13,7 +13,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.4.0";
+export const VERSION = "1.5.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -426,8 +426,11 @@ export function chromeLauncher(config, log) {
     const display = config.displayBase + slot;
     const port = config.cdpBase + slot;
     const processes = [];
+    let displayExit = null;
     function track(child) {
-      const closed = new Promise((resolve) => child.once("close", resolve));
+      const closed = new Promise((resolve) =>
+        child.once("close", (code, signal) => resolve({ code, signal })),
+      );
       child.on("error", (error) =>
         log("warn", "browser process failed", { task, error: error.code }),
       );
@@ -444,7 +447,9 @@ export function chromeLauncher(config, log) {
         [`:${display}`, "-screen", "0", "1920x1200x24", "-nolisten", "tcp", "-noreset"],
         { detached: true, stdio: "ignore" },
       );
-      void track(xvfb);
+      void track(xvfb).then((exit) => {
+        displayExit = exit;
+      });
       env.DISPLAY = `:${display}`;
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
@@ -486,8 +491,48 @@ export function chromeLauncher(config, log) {
         return stopping;
       },
       exited,
+      /** How the X display ended, if it has: a Chrome without one ends too. */
+      displayExit: () => displayExit,
     };
   };
+}
+
+const redact = (text) => text.replace(/[A-Za-z0-9_+=.~-]{24,}/g, "<redacted>");
+
+/**
+ * What may tell why a Chrome ended by itself: the memory left, and the programs started in the
+ * last two minutes. Grok Bot's own programs share the box, and one of them may have ended it.
+ */
+export function boxWitness(
+  read = (file) => fs.readFileSync(file, "utf8"),
+  list = () => fs.readdirSync("/proc"),
+) {
+  const witness = {};
+  try {
+    const available = /MemAvailable:\s+(\d+) kB/.exec(read("/proc/meminfo"));
+    if (available) witness.memAvailableMb = Math.round(Number(available[1]) / 1024);
+  } catch {}
+  try {
+    const uptime = Number(read("/proc/uptime").split(" ")[0]);
+    const recent = [];
+    for (const name of list()) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const stat = read(`/proc/${name}/stat`);
+        // A program's name may hold spaces and brackets: the other fields follow its last ")".
+        // The 20th of them is its start, in hundredths of a second since boot.
+        const started = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]) / 100;
+        const age = uptime - started;
+        if (!(age >= 0 && age < 120)) continue;
+        const command = read(`/proc/${name}/cmdline`).split("\0").join(" ").trim();
+        // Chrome's own helpers and this broker's tailscale calls come and go all the time.
+        if (!command || / --type=|\/tailscale\/bin\//.test(command)) continue;
+        recent.push(`${Math.round(age)}s ${redact(command).slice(0, 160)}`);
+      } catch {}
+    }
+    witness.recent = recent.slice(-30);
+  } catch {}
+  return witness;
 }
 
 /** `Storage.setCookies` over Chrome's browser-level DevTools socket, in batches. */
@@ -743,6 +788,13 @@ async function tabAction(command, input) {
  * from Chrome and leaves the tab open. The connection is loopback, so a frozen sandbox or a lost
  * tailnet connection stops no action halfway.
  */
+// What an agent is told with its next action after its Chrome ended without being asked to.
+const LOST =
+  "Chrome in the cloud computer ended by itself and has been started again. Its tabs are gone, and so is anything typed and not submitted. Logins are kept. Tab ids and refs from before no longer work: open the page again and take a fresh snapshot.";
+
+const GONE =
+  /No node (?:found )?(?:for|with) given (?:backend )?id|does not belong to the document|Could not find node with given id|Node is detached from document|Node does not have a layout object|Cannot find context with specified id/;
+
 export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLimitMs) {
   const chrome = devtools(wsUrl, WebSocketImpl);
   const command = (method, params) => chrome.command(method, params);
@@ -780,7 +832,14 @@ export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLim
       flatten: true,
     });
     chrome.attach(sessionId);
-    const result = await tabAction(command, input);
+    const result = await tabAction(command, input).catch((error) => {
+      // Chrome has several ways of saying that it no longer has the element. The agent needs one.
+      if (GONE.test(String(error?.message)))
+        throw new Error(
+          "The element is no longer on the page or is not shown. Take a fresh snapshot.",
+        );
+      throw error;
+    });
     return input.action === "navigate" ? { tab_id: tab.tab_id, ...result } : { ...tab, ...result };
   } finally {
     clearTimeout(limit);
@@ -812,6 +871,7 @@ export function createBroker(config, deps = {}) {
       ));
   const now = deps.now ?? Date.now;
   const launch = deps.launch ?? chromeLauncher(config, log);
+  const witness = deps.witness ?? (() => ({}));
   const wait = deps.waitForChrome ?? waitForChrome;
   const seed =
     deps.seed ??
@@ -967,10 +1027,19 @@ export function createBroker(config, deps = {}) {
     save();
     running.set(task, session);
     bySecret.set(session.secret, session);
-    handle.exited?.then(() => {
-      if (running.get(task) === session) {
-        void stopTask(task, "chrome exited");
-      }
+    handle.exited?.then((exit) => {
+      if (running.get(task) !== session) return;
+      // Nobody here stopped it. The task's next action is told that its tabs are gone, and the log
+      // keeps what may tell why.
+      record(task).lostAt = now();
+      log("warn", "chrome ended by itself", {
+        task,
+        code: exit?.code ?? null,
+        signal: exit?.signal ?? null,
+        display: handle.displayExit?.() ?? null,
+        ...witness(),
+      });
+      void stopTask(task, "chrome exited");
     });
     return session;
   }
@@ -1021,21 +1090,27 @@ export function createBroker(config, deps = {}) {
     const job = { state: "running", outcome: null, finishedAt: 0, done: null };
     jobs.set(key, job);
     job.done = (lines.get(task) ?? Promise.resolve()).then(async () => {
+      // The task's Chrome ended by itself since its last action: this action's result says so, once.
+      let lost = false;
       try {
         await open(task);
         const session = running.get(task);
         if (!session)
           throw new Error("Chrome stopped before the action ran. Try the action again.");
+        const entry = record(task);
+        lost = Boolean(entry.lostAt);
+        delete entry.lostAt;
         const result = await act(`ws://127.0.0.1:${session.port}${session.wsPath}`, input);
         touch(session);
-        job.outcome = { ok: true, ...result };
+        job.outcome = { ok: true, ...result, ...(lost ? { notice: LOST } : {}) };
       } catch (error) {
+        const message =
+          error?.status === 503
+            ? `All ${config.max} Grok box browsers are busy. Try again shortly.`
+            : String(error?.message ?? error);
         job.outcome = {
           ok: false,
-          error:
-            error?.status === 503
-              ? `All ${config.max} Grok box browsers are busy. Try again shortly.`
-              : String(error?.message ?? error),
+          error: lost ? `${LOST} This action was not carried out: ${message}` : message,
         };
       }
       job.state = "done";
@@ -1273,6 +1348,7 @@ async function main() {
   const broker = createBroker(config, {
     log,
     vitals: () => ({ startedAt, ...keeper.vitals, held: keeper.held() }),
+    witness: boxWitness,
     hold: (forMs) => keeper.hold(forMs),
   });
   const keeping = setInterval(() => void keeper.tick(), keeperEveryMs);

@@ -68,6 +68,7 @@ ts() { "$ts_dir/bin/tailscale" --socket="$sock" "$@"; }
 
 running() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 
+# The broker starts tailscaled again with these arguments at every thaw (tailscaledArgs): keep the two alike.
 if ! running "$ts_dir/tailscaled.pid"; then
   nohup "$ts_dir/bin/tailscaled" --tun=userspace-networking --statedir="$ts_dir/state" \
     --socket="$sock" --port=0 >>"$logs/tailscaled.log" 2>&1 &
@@ -108,6 +109,11 @@ fi
 # The broker, on Node 22+ (it needs the built-in WebSocket client) or Bun.
 runtime=bun
 if command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ]; then runtime=node; fi
+# A running broker from an older broker.mjs is replaced: /health names the file it was started from.
+want=$(sha256sum "$here/broker.mjs" 2>/dev/null | cut -c1-12 || true)
+have=$(curl -fsS -m 2 "http://127.0.0.1:$port/health" 2>/dev/null |
+  python3 -c 'import json,sys;print(json.load(sys.stdin).get("build",""))' 2>/dev/null || true)
+[ -z "$want" ] || [ "$have" = "$want" ] || reconfigure=changed
 if [ -n "$reconfigure" ] && running "$home/broker.pid"; then
   pid=$(cat "$home/broker.pid")
   if [ -r "/proc/$pid/cmdline" ] && tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$here/broker.mjs"; then

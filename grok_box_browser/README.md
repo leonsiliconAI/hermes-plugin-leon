@@ -59,6 +59,14 @@ The broker independently checks the two script hashes when it starts. It posts a
 
 **When Grok Bot pauses the box**, the plugin can wake it before opening a session and while a DevTools connection is actively in use. After a failed browser call, the plugin sends its current local health result to the Worker. The Worker wakes the sandbox, gives it up to 30 seconds for a fresh heartbeat and checks again before sending setup. Browser sessions retain their own tailnet forwarder.
 
+### When the sandbox is frozen
+
+Grok Bot's sandbox is frozen and thawed all day, whether or not a bot runs: on 2026-12-08 tailscaled's log in the box showed 289 thaws in 14 hours, one every 2.6 minutes, each after 23 to 38 seconds frozen. A thawed sandbox has a new network address, so every connection made before the freeze is dead. tailscaled took a median 83 seconds (90th percentile 109) to notice and reconnect to its relay, and the box could not be reached for about half of every day. That, not a restart, was behind "the browser connection failed".
+
+- **The broker replaces tailscaled at each thaw.** A one-second timer that fires more than five seconds late means a thaw. The broker stops tailscaled, starts it with the same arguments as `up.sh`, and waits for it to come online, which takes a few seconds. It also starts tailscaled whenever it has been gone for 15 seconds. It then publishes the port with `tailscale serve` again. `GET /health` reports `thaws`, `lastThawAt`, `tailscaledStarts` and `lastStartMs` (how long the last start took to come online), and `logs/broker.log` has a `tailscaled started` line for each.
+- **A freeze is a pause, not an outage.** No call can reach the box while it is frozen. The Paperclip plugin answers `pending` and the agent calls again ([paperclip-plugin-leon](../../paperclip-plugin-leon/README.md)). The keeper in beeperd asks several times over more than a minute before it calls the box down, before it sends a repair and when it checks one.
+- **`up.sh` replaces an older broker.** `/health` carries `build`, the start of the running `broker.mjs`'s SHA-256. When it differs from the file on disk, `up.sh` stops the broker and starts the new one. Its Chromes close, and their profiles stay.
+
 **After the box restarts**, the Worker can prefix setup to an outgoing Grok task or request setup from the idle primary `Grok Bot` within its send budget. It checks the broker again five minutes after a confirmed repair send. After two failed verifications, Hermes asks Leon to investigate and uses another browser path for the current work.
 
 ### Hermes

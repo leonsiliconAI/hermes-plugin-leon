@@ -11,9 +11,18 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";
+/** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
+export const BUILD = (() => {
+  try {
+    const file = fs.readFileSync(fileURLToPath(import.meta.url));
+    return createHash("sha256").update(file).digest("hex").slice(0, 12);
+  } catch {
+    return "";
+  }
+})();
 const TASK = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SECRET_PATH = /^\/s\/([A-Za-z0-9_-]{24})(\/.*)?$/;
 const RECONNECT_PATH = /^\/r\/([A-Za-z0-9_-]{24})\/devtools\/browser\/current$/;
@@ -102,6 +111,163 @@ export async function sendHeartbeat(config, brokerHealthy, tailnet, send = fetch
 
 export function heartbeatDelay(failures) {
   return Math.min(15 * 60_000, heartbeatEveryMs * 2 ** Math.min(6, failures));
+}
+
+// A wall clock this far ahead of a one-second timer means the sandbox was frozen and thawed.
+const thawGapMs = 5_000;
+const keeperEveryMs = 1_000;
+// up.sh may be starting tailscaled at this moment: only one that stays gone is started again.
+const missingTicks = 15;
+
+/** tailscaled's command line. up.sh starts it the same way on a first run: keep the two alike. */
+function tailscaledArgs(tailnet) {
+  return [
+    "--tun=userspace-networking",
+    `--statedir=${path.join(tailnet, "state")}`,
+    `--socket=${path.join(tailnet, "tailscaled.sock")}`,
+    "--port=0",
+  ];
+}
+
+/** The box's own tailscaled as the keeper sees it: find, stop, start, and wait for it. */
+function tailscaledProcess(home, port, log) {
+  const tailnet = path.join(home, "tailscale");
+  const pidFile = path.join(tailnet, "tailscaled.pid");
+  const binary = path.join(tailnet, "bin", "tailscaled");
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  function alive(pid) {
+    try {
+      // A recycled pid belongs to another program: never signal one that is not tailscaled.
+      return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0] === binary;
+    } catch {
+      return false;
+    }
+  }
+  return {
+    pid() {
+      try {
+        const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+        if (Number.isSafeInteger(pid) && pid > 1 && alive(pid)) return pid;
+      } catch {}
+      // The pid file is gone or stale: a second tailscaled on the same state would only fail.
+      try {
+        for (const name of fs.readdirSync("/proc"))
+          if (/^\d+$/.test(name) && alive(Number(name))) return Number(name);
+      } catch {}
+      return 0;
+    },
+    async stop(pid) {
+      for (const [signal, waitMs] of [
+        ["SIGTERM", 3_000],
+        ["SIGKILL", 2_000],
+      ]) {
+        try {
+          process.kill(pid, signal);
+        } catch {}
+        for (const until = Date.now() + waitMs; Date.now() < until; await pause(100))
+          if (!alive(pid)) return;
+      }
+    },
+    start() {
+      fs.mkdirSync(path.join(home, "logs"), { recursive: true });
+      const output = fs.openSync(path.join(home, "logs", "tailscaled.log"), "a");
+      try {
+        const child = spawn(binary, tailscaledArgs(tailnet), {
+          detached: true,
+          stdio: ["ignore", output, output],
+        });
+        child.on("error", (error) =>
+          log("warn", "tailscaled did not start", { error: error.code }),
+        );
+        child.unref();
+        if (child.pid) fs.writeFileSync(pidFile, String(child.pid), { mode: 0o600 });
+      } finally {
+        fs.closeSync(output);
+      }
+    },
+    async ready(timeoutMs = 20_000) {
+      for (const until = Date.now() + timeoutMs; Date.now() < until; await pause(500))
+        if ((await tailnetProof(home)) === "online") break;
+      // tailscaled keeps what it serves in its state. Publishing the port again costs nothing, and
+      // a box whose port is not served can be reached by nobody.
+      const served = await new Promise((resolve) =>
+        execFile(
+          path.join(tailnet, "bin", "tailscale"),
+          [
+            `--socket=${path.join(tailnet, "tailscaled.sock")}`,
+            ...["serve", "--bg", `--tcp=${port}`, `tcp://127.0.0.1:${port}`],
+          ],
+          { timeout: 10_000 },
+          (error) => resolve(!error),
+        ),
+      );
+      return served && (await tailnetProof(home)) === "online";
+    },
+  };
+}
+
+/**
+ * Keeps the box reachable over the tailnet. Grok Bot's sandbox is frozen for about half a minute
+ * every few minutes and thawed behind a new network address, so every connection tailscaled held
+ * is dead, and it takes it a minute or two to notice (measured 2026-12-08: 289 thaws in 14 hours,
+ * median 83 s each without a relay connection). A new tailscaled connects in seconds, so the keeper
+ * replaces it at every thaw, and starts one whenever none is running. Call `tick` every
+ * `keeperEveryMs`.
+ */
+export function tailnetKeeper(home, port, deps = {}) {
+  const now = deps.now ?? Date.now;
+  const log = deps.log ?? (() => {});
+  const tailscaled = deps.tailscaled ?? tailscaledProcess(home, port, log);
+  // lastStartMs: how long the last start took to come online, the box's time out of reach after a thaw.
+  const vitals = { thaws: 0, lastThawAt: null, tailscaledStarts: 0, lastStartMs: null };
+  let last = now();
+  let working = null;
+  let queued = null;
+  let missing = 0;
+
+  async function replace(reason) {
+    const began = now();
+    const pid = tailscaled.pid();
+    if (pid) await tailscaled.stop(pid);
+    tailscaled.start();
+    vitals.tailscaledStarts++;
+    const ready = await tailscaled.ready();
+    vitals.lastStartMs = now() - began;
+    log(ready ? "info" : "warn", "tailscaled started", { reason, ready, ms: vitals.lastStartMs });
+  }
+
+  function request(reason) {
+    // A thaw during a start leaves that start's connections dead too: start once more after it.
+    if (working) queued = reason;
+    else
+      working = replace(reason)
+        .catch((error) => log("warn", "tailscaled start failed", { reason, error: String(error) }))
+        .finally(() => {
+          working = null;
+          const next = queued;
+          queued = null;
+          if (next) request(next);
+        });
+    return working;
+  }
+
+  function tick() {
+    const gap = now() - last - keeperEveryMs;
+    last = now();
+    if (gap > thawGapMs) {
+      vitals.thaws++;
+      vitals.lastThawAt = last;
+      missing = 0;
+      return request(`thawed after ${Math.round(gap / 1000)} s`);
+    }
+    if (working) return working;
+    missing = tailscaled.pid() ? 0 : missing + 1;
+    if (missing < missingTicks) return null;
+    missing = 0;
+    return request("not running");
+  }
+
+  return { tick, vitals };
 }
 
 export function settings(env = process.env) {
@@ -638,8 +804,10 @@ export function createBroker(config, deps = {}) {
       return json(response, 200, {
         ok: true,
         version: VERSION,
+        build: BUILD,
         running: running.size,
         max: config.max,
+        ...deps.vitals?.(),
       });
     if (!bearerMatches(request.headers.authorization, token))
       return json(response, 401, { error: "unauthorized" });
@@ -735,7 +903,14 @@ export function createBroker(config, deps = {}) {
 
 async function main() {
   const config = settings();
-  const broker = createBroker(config);
+  const log = (level, message, fields = {}) =>
+    process.stdout.write(
+      JSON.stringify({ ts: new Date().toISOString(), level, message, ...fields }) + "\n",
+    );
+  const keeper = tailnetKeeper(config.home, config.port, { log });
+  const startedAt = Date.now();
+  const broker = createBroker(config, { log, vitals: () => ({ startedAt, ...keeper.vitals }) });
+  const keeping = setInterval(() => void keeper.tick(), keeperEveryMs);
   const heartbeat = heartbeatSettings(config.home, path.resolve(process.argv[1]));
   let pulseTimer;
   let stopping = false;
@@ -767,6 +942,7 @@ async function main() {
   const shutdown = () => {
     stopping = true;
     clearInterval(janitor);
+    clearInterval(keeping);
     clearTimeout(pulseTimer);
     broker.server.close();
     void broker.stopAll().finally(() => process.exit(0));

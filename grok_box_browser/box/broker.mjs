@@ -13,7 +13,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.3.0";
+export const VERSION = "1.4.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -138,11 +138,12 @@ export function heartbeatDelay(failures) {
 // A wall clock this far ahead of a one-second timer means the sandbox was frozen and thawed.
 const thawGapMs = 5_000;
 const keeperEveryMs = 1_000;
-// A freeze this long has always cost tailscaled its relay connection (2026-12-08: every freeze of
-// 23 seconds or more did), so tailscaled is replaced without asking. After a shorter one the keeper
-// first asks whether a peer still answers.
-const deadGapMs = 20_000;
-const reachTimeoutMs = 1_500;
+// A caller that is using the box says how long the keeper should wait for its next call. This is
+// the longest it may ask for. For a caller that stays silent tailscaled is replaced once a minute,
+// three times: after that the caller has gone, or is cut off on its own side.
+const holdLimitMs = 60_000;
+const silentEveryMs = 60_000;
+const silentTries = 3;
 // up.sh may be starting tailscaled at this moment: only one that stays gone is started again.
 const missingTicks = 15;
 
@@ -230,94 +231,51 @@ function tailscaledProcess(home, port, log) {
       );
       return served && (await tailnetProof(home)) === "online";
     },
-    /** Whether a peer answers a ping through the relay: the connection survived the freeze. */
-    async reaches(timeoutMs = reachTimeoutMs) {
-      const cli = path.join(tailnet, "bin", "tailscale");
-      const socket = `--socket=${path.join(tailnet, "tailscaled.sock")}`;
-      const peers = await new Promise((resolve) =>
-        execFile(
-          cli,
-          [socket, "status", "--json"],
-          { timeout: 2_000, maxBuffer: 8_388_608 },
-          (_error, stdout) => {
-            try {
-              resolve(onlinePeers(JSON.parse(stdout)));
-            } catch {
-              resolve([]);
-            }
-          },
-        ),
-      );
-      if (!peers.length) return false;
-      return new Promise((resolve) => {
-        let left = peers.length;
-        for (const peer of peers)
-          execFile(
-            cli,
-            [
-              socket,
-              "ping",
-              "--c",
-              "1",
-              "--timeout",
-              `${timeoutMs}ms`,
-              "--until-direct=false",
-              peer,
-            ],
-            { timeout: timeoutMs + 2_000 },
-            (error) => {
-              if (!error) resolve(true);
-              else if (--left === 0) resolve(false);
-            },
-          );
-      });
-    },
   };
-}
-
-/** The tailnet addresses of up to four peers `tailscale status --json` calls online. */
-export function onlinePeers(status) {
-  return Object.values(status?.Peer ?? {})
-    .filter((peer) => peer?.Online === true && typeof peer.TailscaleIPs?.[0] === "string")
-    .map((peer) => peer.TailscaleIPs[0])
-    .slice(0, 4);
 }
 
 /**
  * Keeps the box reachable over the tailnet. Grok Bot hibernates its sandbox every two and a half
- * minutes unless a bot is running, and a long freeze leaves every connection tailscaled held dead,
- * which it takes a minute or two to notice (measured 2026-12-08: 289 thaws in 14 hours, median 83 s
- * each without a relay connection). A new tailscaled connects in seconds, so the keeper replaces it
- * after a long freeze, and starts one whenever none is running. After a short freeze (a caller
- * that keeps waking the box holds it to a few seconds) the connection usually survives, and
- * replacing tailscaled would cut every call under way: the keeper replaces it only when no peer
- * answers a ping and no caller has been heard since the thaw. Call `tick` every `keeperEveryMs`,
- * and `heard` for every request that came over the tailnet.
+ * minutes unless a bot is running, and a freeze leaves the connections tailscaled held dead, which
+ * it takes minutes to notice (measured 2026-12-08: 289 thaws in 14 hours, median 83 s each without
+ * a relay connection). A new tailscaled connects in seconds, so the keeper replaces it after every
+ * thaw, and starts one whenever none is running.
+ *
+ * Nothing the box can ask from inside tells whether others still reach it. On 2026-12-08 a
+ * tailscaled that got an answer to `tailscale ping` from its peers was out of their reach for
+ * fifteen minutes: the answer to a ping comes back over the connection the ping opened. Only a call
+ * that arrives proves the way in. So a caller that is using the box says when its next call is due
+ * (`hold`), and the keeper replaces tailscaled when that call does not come: at most once a minute,
+ * and three times for a caller that stays silent. That covers a freeze too short to see, and a
+ * tailscaled that failed without one.
+ *
+ * Call `tick` every `keeperEveryMs`.
  */
 export function tailnetKeeper(home, port, deps = {}) {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? (() => {});
   const tailscaled = deps.tailscaled ?? tailscaledProcess(home, port, log);
   // lastStartMs: how long the last start took to come online, the box's time out of reach after a thaw.
-  // kept: thaws after which the relay connection still worked, so tailscaled was left running.
-  const vitals = { thaws: 0, lastThawAt: null, tailscaledStarts: 0, lastStartMs: null, kept: 0 };
+  // silences: how often tailscaled was replaced because a caller's next call did not come.
+  const vitals = {
+    thaws: 0,
+    lastThawAt: null,
+    tailscaledStarts: 0,
+    lastStartMs: null,
+    silences: 0,
+  };
   let last = now();
   let working = null;
   let queued = null;
   let missing = 0;
-  let heardCount = 0;
+  // A caller's next call is due by heldUntil, holdMs after its last one. 0: nobody is waited for.
+  let heldUntil = 0;
+  let holdMs = 0;
+  let silentAt = -Infinity;
+  let silentRuns = 0;
 
-  async function replace(reason, mayKeep) {
+  async function replace(reason) {
     const began = now();
-    if (mayKeep) {
-      const before = heardCount;
-      const reaches = await tailscaled.reaches();
-      if (reaches || heardCount > before) {
-        vitals.kept++;
-        log("info", "tailscaled kept", { reason, proof: reaches ? "ping" : "caller" });
-        return;
-      }
-    }
     const pid = tailscaled.pid();
     if (pid) await tailscaled.stop(pid);
     tailscaled.start();
@@ -327,18 +285,19 @@ export function tailnetKeeper(home, port, deps = {}) {
     log(ready ? "info" : "warn", "tailscaled started", { reason, ready, ms: vitals.lastStartMs });
   }
 
-  function request(reason, mayKeep = false) {
+  function request(reason) {
     // A thaw during a start leaves that start's connections dead too: start once more after it.
-    // One that must replace tailscaled is not weakened by a later one that may keep it.
-    if (working) queued = { reason, mayKeep: mayKeep && (queued?.mayKeep ?? true) };
+    if (working) queued = reason;
     else
-      working = replace(reason, mayKeep)
+      working = replace(reason)
         .catch((error) => log("warn", "tailscaled start failed", { reason, error: String(error) }))
         .finally(() => {
           working = null;
+          // Nobody could call during the start: the caller's time begins again.
+          if (heldUntil) heldUntil = now() + holdMs;
           const next = queued;
           queued = null;
-          if (next) request(next.reason, next.mayKeep);
+          if (next) request(next);
         });
     return working;
   }
@@ -350,9 +309,15 @@ export function tailnetKeeper(home, port, deps = {}) {
       vitals.thaws++;
       vitals.lastThawAt = last;
       missing = 0;
-      return request(`thawed after ${Math.round(gap / 1000)} s`, gap < deadGapMs);
+      return request(`thawed after ${Math.round(gap / 1000)} s`);
     }
     if (working) return working;
+    if (heldUntil && last > heldUntil && last - silentAt >= silentEveryMs) {
+      silentAt = last;
+      vitals.silences++;
+      if (++silentRuns >= silentTries) heldUntil = 0;
+      return request("its caller went silent");
+    }
     missing = tailscaled.pid() ? 0 : missing + 1;
     if (missing < missingTicks) return null;
     missing = 0;
@@ -362,9 +327,14 @@ export function tailnetKeeper(home, port, deps = {}) {
   return {
     tick,
     vitals,
-    heard() {
-      heardCount++;
+    /** A caller's next call is due within `forMs`. 0: it is leaving, and none is due. */
+    hold(forMs) {
+      holdMs = Math.max(0, Math.min(holdLimitMs, Math.trunc(Number(forMs) || 0)));
+      heldUntil = holdMs ? now() + holdMs : 0;
+      silentRuns = 0;
+      return holdMs;
     },
+    held: () => heldUntil !== 0,
   };
 }
 
@@ -1170,8 +1140,6 @@ export function createBroker(config, deps = {}) {
     const url = new URL(request.url ?? "/", "http://broker");
     const secret = SECRET_PATH.exec(url.pathname);
     const authorized = bearerMatches(request.headers.authorization, token);
-    // Only a caller on the tailnet knows the token or a session's path: the relay connection works.
-    if (authorized || (secret && bySecret.has(secret[1]))) deps.heard?.();
     if (secret) {
       const session = bySecret.get(secret[1]);
       if (!session) return json(response, 404, { error: "unknown_session" });
@@ -1189,6 +1157,8 @@ export function createBroker(config, deps = {}) {
     if (!authorized) return json(response, 401, { error: "unauthorized" });
     if (request.method === "GET" && url.pathname === "/v1/sessions")
       return json(response, 200, { sessions: list() });
+    if (request.method === "POST" && url.pathname === "/v1/hold")
+      return json(response, 200, { held_ms: deps.hold?.((await readBody(request))?.for_ms) ?? 0 });
     const route = /^\/v1\/sessions(?:\/([^/]+))?(?:\/(release|retire|actions))?$/.exec(
       url.pathname,
     );
@@ -1234,7 +1204,6 @@ export function createBroker(config, deps = {}) {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       return;
     }
-    deps.heard?.();
     if (socket.destroyed) return;
     touch(session);
     const upstream = net.connect(session.port, "127.0.0.1", () => {
@@ -1298,8 +1267,8 @@ async function main() {
   const startedAt = Date.now();
   const broker = createBroker(config, {
     log,
-    vitals: () => ({ startedAt, ...keeper.vitals }),
-    heard: () => keeper.heard(),
+    vitals: () => ({ startedAt, ...keeper.vitals, held: keeper.held() }),
+    hold: (forMs) => keeper.hold(forMs),
   });
   const keeping = setInterval(() => void keeper.tick(), keeperEveryMs);
   const heartbeat = heartbeatSettings(config.home, path.resolve(process.argv[1]));

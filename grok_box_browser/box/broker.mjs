@@ -1083,6 +1083,9 @@ async function tabAction(command, input) {
         if (!first.mousedown) await press();
         await release();
         note = { first, second: await ask("read") };
+      } else if (first && !first.disabled && first.click === 0) {
+        // Not sent again, since the page may have acted on the press. Kept for the log.
+        note = { first };
       }
       await ask("stop");
       command("Runtime.releaseObject", { objectId: watcher }).catch(() => {});
@@ -1445,7 +1448,13 @@ export function createBroker(config, deps = {}) {
           input,
         );
         if (repeated)
-          log("warn", "click did not reach the page and was sent again", { task, ...repeated });
+          log(
+            repeated.second === undefined ? "info" : "warn",
+            repeated.second === undefined
+              ? "click made no click event in the page"
+              : "click did not reach the page and was sent again",
+            { task, ...repeated },
+          );
         touch(session);
         job.outcome = { ok: true, ...result, ...(lost ? { notice: LOST } : {}) };
       } catch (error) {

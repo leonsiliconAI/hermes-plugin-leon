@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { test } from "node:test";
 
 import { BUILD, createBroker, settings, tailnetKeeper } from "../grok_box_browser/box/broker.mjs";
@@ -121,4 +122,13 @@ test("/health names the broker's build and the keeper's counts, without a token"
     tailscaledStarts: 4,
     lastStartMs: 2,
   });
+});
+
+test("the broker's source keeps the marker beeperd's keeper looks for before it upgrades a box", () => {
+  // apps/beeperd/internal/grokrelay/box.go, buildMarker: a broker.mjs without it never names a build.
+  const source = fs.readFileSync(
+    new URL("../grok_box_browser/box/broker.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.ok(source.includes("build: BUILD"));
 });

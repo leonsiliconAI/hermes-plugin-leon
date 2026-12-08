@@ -466,7 +466,22 @@ export function chromeLauncher(config, log) {
     ];
     if (config.headless) args.push("--headless=new");
     args.push("about:blank");
-    const chrome = spawn(config.chrome, args, { detached: true, stdio: "ignore", env });
+    // What Chrome writes as it goes is the only word there is on why it went: keep it.
+    const said = path.join(config.home, "logs", `chrome-${slot}.log`);
+    let stderr = "ignore";
+    try {
+      fs.mkdirSync(path.dirname(said), { recursive: true });
+      if ((fs.statSync(said, { throwIfNoEntry: false })?.size ?? 0) > 1_000_000)
+        fs.renameSync(said, `${said}.1`);
+      stderr = fs.openSync(said, "a", 0o600);
+      fs.writeSync(stderr, `${RUN}${new Date().toISOString()} ${task}\n`);
+    } catch {}
+    const chrome = spawn(config.chrome, args, {
+      detached: true,
+      stdio: ["ignore", "ignore", stderr],
+      env,
+    });
+    if (typeof stderr === "number") fs.closeSync(stderr);
     const exited = track(chrome);
     let stopping;
     function signal(name) {
@@ -493,11 +508,28 @@ export function chromeLauncher(config, log) {
       exited,
       /** How the X display ended, if it has: a Chrome without one ends too. */
       displayExit: () => displayExit,
+      /** The last lines Chrome wrote to stderr in this run. */
+      lastWords() {
+        try {
+          const text = fs.readFileSync(said, "utf8");
+          return text
+            .slice(text.lastIndexOf(RUN) + RUN.length)
+            .split("\n")
+            .slice(1)
+            .filter((line) => line.trim())
+            .slice(-12)
+            .map((line) => redact(line).slice(0, 200));
+        } catch {
+          return null;
+        }
+      },
     };
   };
 }
 
 const redact = (text) => text.replace(/[A-Za-z0-9_+=.~-]{24,}/g, "<redacted>");
+/** Starts each run's part of a slot's Chrome log. */
+const RUN = "\n=== ";
 
 /**
  * What may tell why a Chrome ended by itself: the memory left, and the programs started in the
@@ -1042,6 +1074,7 @@ export function createBroker(config, deps = {}) {
         code: exit?.code ?? null,
         signal: exit?.signal ?? null,
         display: handle.displayExit?.() ?? null,
+        said: handle.lastWords?.() ?? null,
         ...witness(),
       });
       void stopTask(task, "chrome exited");

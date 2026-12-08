@@ -7,13 +7,14 @@
 
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import dns from "node:dns";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.5.0";
+export const VERSION = "1.6.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -314,6 +315,9 @@ export function tailnetKeeper(home, port, deps = {}) {
       missing = 0;
       // A caller that is using the box keeps waking it: after a freeze this long none is waited for.
       if (gap > holdLimitMs) heldUntil = 0;
+      try {
+        deps.thawed?.();
+      } catch {}
       return request(`thawed after ${Math.round(gap / 1000)} s`);
     }
     if (working) return working;
@@ -362,6 +366,8 @@ export function settings(env = process.env) {
     headless: env.GBB_HEADLESS === "1",
     displayBase: number("GBB_DISPLAY_BASE", 100),
     cdpBase: number("GBB_CDP_BASE", 9401),
+    // The loopback port of the proxy the Chromes browse through, or 0 for none.
+    proxyPort: env.GBB_PROXY_PORT === "0" ? 0 : number("GBB_PROXY_PORT", 9399),
     tokenFile: env.GBB_TOKEN_FILE || path.join(home, "token"),
   };
 }
@@ -420,6 +426,221 @@ function bearerMatches(header, token) {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
+const HOP_BY_HOP = [
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "upgrade",
+];
+const forwarded = (headers) =>
+  Object.fromEntries(Object.entries(headers).filter(([name]) => !HOP_BY_HOP.includes(name)));
+
+/**
+ * A host's addresses, IPv4 first. The proxy tries them one after another by itself, so a computer
+ * without a route for IPv6 does not depend on the runtime trying the other family.
+ */
+async function addressesOf(host, lookup) {
+  if (net.isIP(host)) return [host];
+  let timer;
+  const found = await Promise.race([
+    lookup(host, { all: true }),
+    new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("lookup timed out")), 5_000);
+    }),
+  ]).finally(() => clearTimeout(timer));
+  const list = (Array.isArray(found) ? found : [found]).filter((entry) => entry?.address);
+  const ordered = [...list.filter((e) => e.family !== 6), ...list.filter((e) => e.family === 6)];
+  if (!ordered.length) throw new Error("no address");
+  return ordered.slice(0, 6).map((entry) => entry.address);
+}
+
+/** One connection attempt: the connected socket, or null when it failed or took too long. */
+function attempt(connect, address, port, track, ms) {
+  return new Promise((resolve) => {
+    let socket;
+    let settled = false;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!value) socket?.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => settle(null), ms);
+    try {
+      socket = track(connect({ host: address, port }));
+    } catch {
+      settle(null);
+      return;
+    }
+    socket.once("connect", () => settle(socket));
+    socket.on("error", () => settle(null));
+    socket.once("close", () => settle(null));
+  });
+}
+
+/**
+ * The proxy on loopback that every Chrome here browses through. A thaw leaves each connection a
+ * Chrome held to a site dead, and Chrome has no way to tell: a request on one waits ten seconds
+ * where the site speaks HTTP/2, and for as long as TCP keeps trying where it does not (measured
+ * 2026-12-08: 10.1 s for the site in use, 0.2 s for one never visited). Chrome's connection to this
+ * proxy is loopback and lives through a freeze, so `drop` closes every one after a thaw and Chrome
+ * opens new ones at its next request. It decrypts nothing: an HTTPS site is a tunnel of bytes.
+ */
+export function forwardProxy(deps = {}) {
+  const connect = deps.connect ?? net.connect;
+  const lookup = deps.lookup ?? dns.promises.lookup;
+  const attemptMs = deps.attemptMs ?? 4_000;
+  const sockets = new Set();
+  const track = (socket) => {
+    if (sockets.has(socket)) return socket;
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    return socket;
+  };
+
+  // A site without TLS: Chrome sends the whole address, and the request is made again from here.
+  const server = http.createServer(async (request, response) => {
+    let url;
+    try {
+      url = new URL(request.url ?? "");
+      if (url.protocol !== "http:") throw new Error("not HTTP");
+    } catch {
+      response.writeHead(400).end();
+      return;
+    }
+    const name = url.hostname.replace(/^\[|\]$/g, "");
+    let host = name;
+    try {
+      [host] = await addressesOf(name, lookup);
+    } catch {
+      response.writeHead(502).end();
+      return;
+    }
+    if (response.destroyed) return;
+    const upstream = http.request(
+      {
+        host,
+        port: url.port || 80,
+        method: request.method,
+        path: url.pathname + url.search,
+        headers: forwarded(request.headers),
+        agent: false,
+      },
+      (answer) => {
+        const headers = forwarded(answer.headers);
+        delete headers["transfer-encoding"];
+        response.writeHead(answer.statusCode ?? 502, answer.statusMessage, headers);
+        answer.pipe(response);
+        answer.on("error", () => response.destroy());
+      },
+    );
+    upstream.on("socket", track);
+    upstream.on("error", () => {
+      if (response.headersSent) response.destroy();
+      else response.writeHead(502).end();
+    });
+    request.on("error", () => upstream.destroy());
+    response.on("close", () => upstream.destroy());
+    request.pipe(upstream);
+  });
+  server.on("connection", track);
+  server.on("clientError", (_error, socket) => socket.destroy());
+
+  // Everything else, HTTPS and WebSockets among it, is a tunnel to the host and port Chrome names.
+  server.on("connect", async (request, client, head) => {
+    const target = /^(?:\[([0-9a-fA-F:.]+)\]|([^:[\]\s]+)):(\d{1,5})$/.exec(request.url ?? "");
+    if (!target || client.destroyed) {
+      client.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      return;
+    }
+    client.on("error", () => client.destroy());
+    let upstream = null;
+    try {
+      for (const address of await addressesOf(target[1] ?? target[2], lookup)) {
+        if (client.destroyed) return;
+        upstream = await attempt(connect, address, Number(target[3]), track, attemptMs);
+        if (upstream) break;
+      }
+    } catch {}
+    if (!upstream || client.destroyed) {
+      upstream?.destroy();
+      if (!client.destroyed) client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      return;
+    }
+    const end = () => {
+      client.destroy();
+      upstream.destroy();
+    };
+    upstream.on("error", end);
+    upstream.once("close", () => client.destroy());
+    client.once("close", () => upstream.destroy());
+    upstream.setNoDelay(true);
+    client.setNoDelay(true);
+    client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head?.length) upstream.write(head);
+    upstream.pipe(client);
+    client.pipe(upstream);
+  });
+
+  return {
+    server,
+    /** Closes every connection, Chrome's side and the site's, and says how many there were. */
+    drop() {
+      const count = sockets.size;
+      droppedAt = Date.now();
+      for (const socket of sockets) socket.destroy();
+      return count;
+    },
+    connections: () => sockets.size,
+  };
+}
+
+/** When a proxy here last closed its connections: a page load cut by that is made once more. */
+let droppedAt = 0;
+
+/**
+ * Whether the proxy on `proxyPort` carries a tunnel: no Chrome is sent through one that has not,
+ * in this runtime and on this port, because a Chrome behind a proxy that fails reaches nothing.
+ */
+export function tunnelWorks(proxyPort, timeoutMs = 3_000) {
+  return new Promise((resolve) => {
+    const granted = "HTTP/1.1 200 Connection Established\r\n\r\n";
+    const echo = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.pipe(socket);
+    });
+    let client;
+    const done = (works) => {
+      clearTimeout(timer);
+      client?.destroy();
+      echo.close();
+      resolve(works);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    echo.on("error", () => done(false));
+    echo.listen(0, "127.0.0.1", () => {
+      const target = `127.0.0.1:${echo.address().port}`;
+      let heard = "";
+      client = net.connect(proxyPort, "127.0.0.1", () =>
+        client.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`),
+      );
+      client.on("error", () => done(false));
+      client.on("close", () => done(false));
+      client.on("data", (chunk) => {
+        heard += chunk;
+        if (heard === granted) client.write("through");
+        else if (heard === `${granted}through`) done(true);
+        else if (!`${granted}through`.startsWith(heard)) done(false);
+      });
+    });
+  });
+}
+
 /** Chrome and its X display for one task, started on demand. */
 export function chromeLauncher(config, log) {
   return async function launch({ task, slot, profile }) {
@@ -465,6 +686,7 @@ export function chromeLauncher(config, log) {
       "--start-maximized",
     ];
     if (config.headless) args.push("--headless=new");
+    if (config.proxyServer) args.push(`--proxy-server=${config.proxyServer}`);
     args.push("about:blank");
     // What Chrome writes as it goes is the only word there is on why it went: keep it.
     const said = path.join(config.home, "logs", `chrome-${slot}.log`);
@@ -752,7 +974,11 @@ async function actionElement(command, input) {
 async function tabAction(command, input) {
   switch (input.action) {
     case "navigate": {
-      const { errorText } = await command("Page.navigate", { url: input.url });
+      const started = Date.now();
+      let { errorText } = await command("Page.navigate", { url: input.url });
+      // The proxy closed every connection after a thaw while this page was on its way: once more.
+      if (errorText && droppedAt >= started)
+        ({ errorText } = await command("Page.navigate", { url: input.url }));
       if (errorText) throw new Error(errorText);
       return { requested_url: input.url };
     }
@@ -926,6 +1152,7 @@ export function createBroker(config, deps = {}) {
   const reconnectTasks = new Map();
   const jobs = new Map(); // `${task}/${id}` -> an action that is running or whose result is kept
   const lines = new Map(); // task -> its last action: a task's actions run one at a time
+  const removing = new Map(); // task -> its old profile being deleted, which a new one waits for
   for (const [task, entry] of Object.entries(state.tasks)) {
     if (
       TASK.test(task) &&
@@ -1021,6 +1248,7 @@ export function createBroker(config, deps = {}) {
     let handle;
     try {
       const profile = path.join(profiles, task);
+      await removing.get(task);
       fs.mkdirSync(profile, { recursive: true });
       handle = await launch({ task, slot, profile });
       const version = await wait(handle.port);
@@ -1187,7 +1415,15 @@ export function createBroker(config, deps = {}) {
       const abandoned = now() - (entry.lastUsed ?? entry.created ?? 0) > config.unusedMs;
       if (!retired && !abandoned) continue;
       revokeReconnect(entry);
-      fs.rmSync(path.join(profiles, task), { recursive: true, force: true });
+      // Not in one go: a large profile takes seconds, and while this program waited for it no
+      // Chrome could browse and the pause would pass for a thaw.
+      const gone = fs.promises
+        .rm(path.join(profiles, task), { recursive: true, force: true })
+        .catch(() => {})
+        .finally(() => {
+          if (removing.get(task) === gone) removing.delete(task);
+        });
+      removing.set(task, gone);
       delete state.tasks[task];
       log("info", "profile deleted", { task, reason: retired ? "retired" : "unused" });
     }
@@ -1385,11 +1621,43 @@ async function main() {
     process.stdout.write(
       JSON.stringify({ ts: new Date().toISOString(), level, message, ...fields }) + "\n",
     );
-  const keeper = tailnetKeeper(config.home, config.port, { log });
+  // One request's fault must not end every task's Chrome with this program.
+  for (const event of ["uncaughtException", "unhandledRejection"])
+    process.on(event, (error) =>
+      log("error", event, { error: redact(String(error?.stack ?? error)).slice(0, 800) }),
+    );
+  const proxy = config.proxyPort ? forwardProxy() : null;
+  proxy?.server.on("error", (error) => {
+    // Without the proxy the Chromes browse as before, and wait out their dead connections.
+    config.proxyServer = undefined;
+    log("warn", "proxy unavailable", { error: error.code ?? String(error) });
+  });
+  proxy?.server.listen(config.proxyPort, "127.0.0.1", async () => {
+    const works = await tunnelWorks(config.proxyPort).catch(() => false);
+    if (works) config.proxyServer = `http://127.0.0.1:${config.proxyPort}`;
+    log(works ? "info" : "warn", works ? "proxy ready" : "proxy unavailable", {
+      port: config.proxyPort,
+    });
+  });
+  const keeper = tailnetKeeper(config.home, config.port, {
+    log,
+    thawed: () => {
+      if (!config.proxyServer) return;
+      log("info", "connections dropped", { reason: "thawed", count: proxy.drop() });
+    },
+  });
   const startedAt = Date.now();
   const broker = createBroker(config, {
     log,
-    vitals: () => ({ startedAt, ...keeper.vitals, held: keeper.held() }),
+    vitals: () => ({
+      startedAt,
+      ...keeper.vitals,
+      held: keeper.held(),
+      proxied: Boolean(config.proxyServer),
+      runtime: process.versions.bun
+        ? `bun ${process.versions.bun}`
+        : `node ${process.versions.node}`,
+    }),
     witness: boxWitness,
     hold: (forMs) => keeper.hold(forMs),
   });
@@ -1428,11 +1696,16 @@ async function main() {
     clearInterval(keeping);
     clearTimeout(pulseTimer);
     broker.server.close();
+    proxy?.server.close();
     void broker.stopAll().finally(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+  broker.server.on("error", (error) => {
+    process.stderr.write(`${error?.stack ?? error}\n`);
+    process.exit(1);
+  });
   broker.server.listen(config.port, "127.0.0.1", () => {
     process.stdout.write(
       JSON.stringify({

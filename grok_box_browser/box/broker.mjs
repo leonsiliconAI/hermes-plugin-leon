@@ -13,7 +13,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.2.0";
+export const VERSION = "1.3.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -26,6 +26,28 @@ export const BUILD = (() => {
 const TASK = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SECRET_PATH = /^\/s\/([A-Za-z0-9_-]{24})(\/.*)?$/;
 const RECONNECT_PATH = /^\/r\/([A-Za-z0-9_-]{24})\/devtools\/browser\/current$/;
+const ACTION_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const ACTIONS = ["tabs", "navigate", "snapshot", "click", "type", "press", "new_tab", "close_tab"];
+const KEY_CODES = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Escape: 27,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Delete: 46,
+};
+// How long one action may take in Chrome, how long its result is kept for the caller to collect,
+// and the longest a request waits for it.
+const actionLimitMs = 45_000;
+const actionKeepMs = 10 * 60_000;
+const actionWaitMs = 25_000;
 const heartbeatEveryMs = 20_000;
 
 export function heartbeatSettings(home, brokerPath) {
@@ -116,6 +138,11 @@ export function heartbeatDelay(failures) {
 // A wall clock this far ahead of a one-second timer means the sandbox was frozen and thawed.
 const thawGapMs = 5_000;
 const keeperEveryMs = 1_000;
+// A freeze this long has always cost tailscaled its relay connection (2026-12-08: every freeze of
+// 23 seconds or more did), so tailscaled is replaced without asking. After a shorter one the keeper
+// first asks whether a peer still answers.
+const deadGapMs = 20_000;
+const reachTimeoutMs = 1_500;
 // up.sh may be starting tailscaled at this moment: only one that stays gone is started again.
 const missingTicks = 15;
 
@@ -203,30 +230,94 @@ function tailscaledProcess(home, port, log) {
       );
       return served && (await tailnetProof(home)) === "online";
     },
+    /** Whether a peer answers a ping through the relay: the connection survived the freeze. */
+    async reaches(timeoutMs = reachTimeoutMs) {
+      const cli = path.join(tailnet, "bin", "tailscale");
+      const socket = `--socket=${path.join(tailnet, "tailscaled.sock")}`;
+      const peers = await new Promise((resolve) =>
+        execFile(
+          cli,
+          [socket, "status", "--json"],
+          { timeout: 2_000, maxBuffer: 8_388_608 },
+          (_error, stdout) => {
+            try {
+              resolve(onlinePeers(JSON.parse(stdout)));
+            } catch {
+              resolve([]);
+            }
+          },
+        ),
+      );
+      if (!peers.length) return false;
+      return new Promise((resolve) => {
+        let left = peers.length;
+        for (const peer of peers)
+          execFile(
+            cli,
+            [
+              socket,
+              "ping",
+              "--c",
+              "1",
+              "--timeout",
+              `${timeoutMs}ms`,
+              "--until-direct=false",
+              peer,
+            ],
+            { timeout: timeoutMs + 2_000 },
+            (error) => {
+              if (!error) resolve(true);
+              else if (--left === 0) resolve(false);
+            },
+          );
+      });
+    },
   };
 }
 
+/** The tailnet addresses of up to four peers `tailscale status --json` calls online. */
+export function onlinePeers(status) {
+  return Object.values(status?.Peer ?? {})
+    .filter((peer) => peer?.Online === true && typeof peer.TailscaleIPs?.[0] === "string")
+    .map((peer) => peer.TailscaleIPs[0])
+    .slice(0, 4);
+}
+
 /**
- * Keeps the box reachable over the tailnet. Grok Bot's sandbox is frozen for about half a minute
- * every few minutes and thawed behind a new network address, so every connection tailscaled held
- * is dead, and it takes it a minute or two to notice (measured 2026-12-08: 289 thaws in 14 hours,
- * median 83 s each without a relay connection). A new tailscaled connects in seconds, so the keeper
- * replaces it at every thaw, and starts one whenever none is running. Call `tick` every
- * `keeperEveryMs`.
+ * Keeps the box reachable over the tailnet. Grok Bot hibernates its sandbox every two and a half
+ * minutes unless a bot is running, and a long freeze leaves every connection tailscaled held dead,
+ * which it takes a minute or two to notice (measured 2026-12-08: 289 thaws in 14 hours, median 83 s
+ * each without a relay connection). A new tailscaled connects in seconds, so the keeper replaces it
+ * after a long freeze, and starts one whenever none is running. After a short freeze (a caller
+ * that keeps waking the box holds it to a few seconds) the connection usually survives, and
+ * replacing tailscaled would cut every call under way: the keeper replaces it only when no peer
+ * answers a ping and no caller has been heard since the thaw. Call `tick` every `keeperEveryMs`,
+ * and `heard` for every request that came over the tailnet.
  */
 export function tailnetKeeper(home, port, deps = {}) {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? (() => {});
   const tailscaled = deps.tailscaled ?? tailscaledProcess(home, port, log);
   // lastStartMs: how long the last start took to come online, the box's time out of reach after a thaw.
-  const vitals = { thaws: 0, lastThawAt: null, tailscaledStarts: 0, lastStartMs: null };
+  // kept: thaws after which the relay connection still worked, so tailscaled was left running.
+  const vitals = { thaws: 0, lastThawAt: null, tailscaledStarts: 0, lastStartMs: null, kept: 0 };
   let last = now();
   let working = null;
   let queued = null;
   let missing = 0;
+  let heardCount = 0;
 
-  async function replace(reason) {
+  async function replace(reason, mayKeep) {
     const began = now();
+    if (mayKeep) {
+      const before = heardCount;
+      const reaches = await tailscaled.reaches();
+      if (reaches || heardCount > before) {
+        vitals.kept++;
+        log("info", "tailscaled kept", { reason, proof: reaches ? "ping" : "caller" });
+        return;
+      }
+    }
     const pid = tailscaled.pid();
     if (pid) await tailscaled.stop(pid);
     tailscaled.start();
@@ -236,17 +327,18 @@ export function tailnetKeeper(home, port, deps = {}) {
     log(ready ? "info" : "warn", "tailscaled started", { reason, ready, ms: vitals.lastStartMs });
   }
 
-  function request(reason) {
+  function request(reason, mayKeep = false) {
     // A thaw during a start leaves that start's connections dead too: start once more after it.
-    if (working) queued = reason;
+    // One that must replace tailscaled is not weakened by a later one that may keep it.
+    if (working) queued = { reason, mayKeep: mayKeep && (queued?.mayKeep ?? true) };
     else
-      working = replace(reason)
+      working = replace(reason, mayKeep)
         .catch((error) => log("warn", "tailscaled start failed", { reason, error: String(error) }))
         .finally(() => {
           working = null;
           const next = queued;
           queued = null;
-          if (next) request(next);
+          if (next) request(next.reason, next.mayKeep);
         });
     return working;
   }
@@ -258,7 +350,7 @@ export function tailnetKeeper(home, port, deps = {}) {
       vitals.thaws++;
       vitals.lastThawAt = last;
       missing = 0;
-      return request(`thawed after ${Math.round(gap / 1000)} s`);
+      return request(`thawed after ${Math.round(gap / 1000)} s`, gap < deadGapMs);
     }
     if (working) return working;
     missing = tailscaled.pid() ? 0 : missing + 1;
@@ -267,7 +359,13 @@ export function tailnetKeeper(home, port, deps = {}) {
     return request("not running");
   }
 
-  return { tick, vitals };
+  return {
+    tick,
+    vitals,
+    heard() {
+      heardCount++;
+    },
+  };
 }
 
 export function settings(env = process.env) {
@@ -495,6 +593,226 @@ async function waitForChrome(port, timeoutMs = 30_000, fetchImpl = fetch) {
   }
 }
 
+function refusal(message) {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
+/**
+ * Refuses an action Chrome must not be given. The Paperclip plugin checks the same before it sends
+ * one (apps/paperclip-plugin-leon/grok-box-action.ts): keep the two alike.
+ */
+export function checkAction(input) {
+  if (!input || typeof input !== "object" || !ACTIONS.includes(input.action))
+    throw refusal("Choose a supported browser action.");
+  for (const name of ["tab_id", "url", "selector", "text", "key"])
+    if (input[name] !== undefined && typeof input[name] !== "string")
+      throw refusal(`Pass ${name} as text.`);
+  if ((input.text?.length ?? 0) > 100_000)
+    throw refusal("Pass at most 100,000 characters of text.");
+  if (input.action === "navigate" || (input.action === "new_tab" && input.url !== undefined)) {
+    const url = URL.canParse(input.url ?? "") ? new URL(input.url) : null;
+    if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password)
+      throw refusal("Pass an HTTP or HTTPS URL without embedded credentials.");
+  }
+  if (input.action === "click" || input.action === "type") {
+    if (!input.tab_id) throw refusal("Pass the tab_id from the snapshot or tab list.");
+    const hasRef = Number.isSafeInteger(input.ref) && input.ref > 0;
+    if ((input.ref !== undefined && !hasRef) || hasRef === Boolean(input.selector?.trim()))
+      throw refusal("Pass either a snapshot ref or a CSS selector.");
+    if (input.action === "type" && !input.text) throw refusal("Pass the text to type.");
+  }
+  if (input.action === "press" && !Object.hasOwn(KEY_CODES, input.key ?? ""))
+    throw refusal(`Choose a key from ${Object.keys(KEY_CODES).join(", ")}.`);
+  if (input.action === "close_tab" && !input.tab_id) throw refusal("Pass the tab_id to close.");
+}
+
+/** One connection to a Chrome's browser-level DevTools socket. `command` rejects once it is gone. */
+function devtools(wsUrl, WebSocketImpl = globalThis.WebSocket) {
+  if (typeof WebSocketImpl !== "function") throw new Error("this runtime has no WebSocket client");
+  const socket = new WebSocketImpl(wsUrl);
+  const pending = new Map();
+  let next = 0;
+  let failure;
+  let sessionId;
+  const { promise: opened, resolve: open, reject: refuse } = Promise.withResolvers();
+  opened.catch(() => {});
+  function fail(message) {
+    if (failure) return;
+    failure = new Error(message);
+    refuse(failure);
+    for (const settle of pending.values()) settle({ error: failure });
+    pending.clear();
+  }
+  socket.onopen = () => open();
+  socket.onerror = () => fail("Chrome's DevTools socket could not be reached.");
+  socket.onclose = () => fail("Chrome closed its DevTools socket during the action.");
+  socket.onmessage = (event) => {
+    let message;
+    try {
+      message = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    const settle = pending.get(message.id);
+    if (!settle) return;
+    pending.delete(message.id);
+    settle(message);
+  };
+  return {
+    opened,
+    /** Sends the commands that follow to one tab. */
+    attach(id) {
+      sessionId = id;
+    },
+    command(method, params) {
+      return new Promise((resolve, reject) => {
+        if (failure) return reject(failure);
+        const id = ++next;
+        pending.set(id, (message) =>
+          message.error ? reject(new Error(message.error.message)) : resolve(message.result),
+        );
+        socket.send(JSON.stringify({ id, method, params, sessionId }));
+      });
+    },
+    close(message = "The DevTools socket was closed.") {
+      fail(message);
+      try {
+        socket.close();
+      } catch {}
+    },
+  };
+}
+
+async function actionElement(command, input) {
+  if (input.ref !== undefined) return { backendNodeId: input.ref };
+  const { root } = await command("DOM.getDocument");
+  const { nodeIds } = await command("DOM.querySelectorAll", {
+    nodeId: root.nodeId,
+    selector: input.selector,
+  });
+  if (nodeIds.length !== 1)
+    throw new Error(
+      `The CSS selector matched ${nodeIds.length} elements. Use a unique selector or a fresh ref.`,
+    );
+  return { nodeId: nodeIds[0] };
+}
+
+async function tabAction(command, input) {
+  switch (input.action) {
+    case "navigate": {
+      const { errorText } = await command("Page.navigate", { url: input.url });
+      if (errorText) throw new Error(errorText);
+      return { requested_url: input.url };
+    }
+    case "snapshot": {
+      const { nodes } = await command("Accessibility.getFullAXTree");
+      const snapshot = nodes.flatMap(({ ignored, role, name, backendDOMNodeId }) => {
+        if (ignored || !role?.value || role.value === "InlineTextBox") return [];
+        if (!name?.value && ["none", "generic", "StaticText"].includes(role.value)) return [];
+        return [{ role: role.value, name: name?.value?.slice(0, 300), ref: backendDOMNodeId }];
+      });
+      const offset = Math.max(0, Math.trunc(Number(input.offset) || 0));
+      const end = offset + 100;
+      return {
+        snapshot: snapshot.slice(offset, end),
+        next_offset: end < snapshot.length ? end : null,
+      };
+    }
+    case "click": {
+      const target = await actionElement(command, input);
+      await command("DOM.scrollIntoViewIfNeeded", target);
+      const { object } = await command("DOM.resolveNode", target);
+      const { result } = await command("Runtime.callFunctionOn", {
+        objectId: object.objectId,
+        functionDeclaration: `function () {
+          const rect = this.getBoundingClientRect();
+          const x = (Math.max(rect.left, 0) + Math.min(rect.right, innerWidth)) / 2;
+          const y = (Math.max(rect.top, 0) + Math.min(rect.bottom, innerHeight)) / 2;
+          const hit = this.getRootNode().elementFromPoint(x, y);
+          if (this.ownerDocument.defaultView === this.ownerDocument.defaultView.top && this.contains(hit))
+            return {x, y};
+        }`,
+        returnByValue: true,
+      });
+      if (!result.value) throw new Error("The element cannot be clicked. Take a fresh snapshot.");
+      const position = { ...result.value, button: "left", clickCount: 1 };
+      await command("Input.dispatchMouseEvent", { type: "mousePressed", ...position });
+      await command("Input.dispatchMouseEvent", { type: "mouseReleased", ...position });
+      return {};
+    }
+    case "type":
+      await command("DOM.focus", await actionElement(command, input));
+      await command("Input.insertText", { text: input.text });
+      return {};
+    case "press": {
+      const event = {
+        key: input.key,
+        code: input.key,
+        windowsVirtualKeyCode: KEY_CODES[input.key],
+      };
+      await command("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        ...event,
+        text: input.key === "Enter" ? "\r" : undefined,
+      });
+      await command("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+      return {};
+    }
+    default:
+      throw new Error("Choose a supported tab action.");
+  }
+}
+
+/**
+ * Runs one browser action over a DevTools connection of its own, which it closes: that detaches
+ * from Chrome and leaves the tab open. The connection is loopback, so a frozen sandbox or a lost
+ * tailnet connection stops no action halfway.
+ */
+export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLimitMs) {
+  const chrome = devtools(wsUrl, WebSocketImpl);
+  const command = (method, params) => chrome.command(method, params);
+  const limit = setTimeout(
+    () =>
+      chrome.close(
+        `Chrome did not finish the action in ${Math.round(limitMs / 1000)} seconds. Take a snapshot to see where the tab is.`,
+      ),
+    limitMs,
+  );
+  try {
+    await chrome.opened;
+    if (input.action === "new_tab") {
+      const { targetId } = await command("Target.createTarget", {
+        url: input.url ?? "about:blank",
+      });
+      return { tab_id: targetId };
+    }
+    const { targetInfos } = await command("Target.getTargets");
+    const tabs = targetInfos
+      .filter((target) => target.type === "page")
+      .map(({ targetId, title, url }) => ({ tab_id: targetId, title, url }));
+    if (input.action === "tabs") return { tabs };
+    if (!input.tab_id && tabs.length > 1)
+      throw new Error("More than one tab is open. Use tabs and pass the intended tab_id.");
+    const tab = input.tab_id ? tabs.find((item) => item.tab_id === input.tab_id) : tabs[0];
+    if (!tab) throw new Error("The tab is unavailable. List tabs or open one with new_tab.");
+    if (input.action === "close_tab") {
+      const { success } = await command("Target.closeTarget", { targetId: tab.tab_id });
+      if (!success) throw new Error("Chrome did not close the tab.");
+      return { tab_id: tab.tab_id };
+    }
+    const { sessionId } = await command("Target.attachToTarget", {
+      targetId: tab.tab_id,
+      flatten: true,
+    });
+    chrome.attach(sessionId);
+    const result = await tabAction(command, input);
+    return input.action === "navigate" ? { tab_id: tab.tab_id, ...result } : { ...tab, ...result };
+  } finally {
+    clearTimeout(limit);
+    chrome.close();
+  }
+}
+
 function readState(file) {
   try {
     const state = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -524,6 +842,7 @@ export function createBroker(config, deps = {}) {
     deps.seed ??
     (async (wsUrl) =>
       applyCookies(wsUrl, seedCookies(fs.readFileSync(config.seed, "utf8"), now() / 1000)));
+  const act = deps.act ?? runAction;
   const token = deps.token ?? fs.readFileSync(config.tokenFile, "utf8").trim();
   const stateFile = path.join(config.home, "state.json");
   const profiles = path.join(config.home, "profiles");
@@ -534,6 +853,8 @@ export function createBroker(config, deps = {}) {
   const stopping = new Map(); // task -> Promise of its old browser exiting
   const slots = new Set(); // occupied by a launch, a running browser, or a browser still exiting
   const reconnectTasks = new Map();
+  const jobs = new Map(); // `${task}/${id}` -> an action that is running or whose result is kept
+  const lines = new Map(); // task -> its last action: a task's actions run one at a time
   for (const [task, entry] of Object.entries(state.tasks)) {
     if (
       TASK.test(task) &&
@@ -712,7 +1033,60 @@ export function createBroker(config, deps = {}) {
     return retire || Boolean(closed);
   }
 
+  /**
+   * Starts the action `id` in the task's Chrome, or returns the one already started under that id.
+   * The caller chooses the id and may send it again whenever an answer was lost: the action runs
+   * once, and its result waits here to be collected.
+   */
+  function submit(task, id, input) {
+    const key = `${task}/${id}`;
+    const known = jobs.get(key);
+    if (known) return known;
+    checkAction(input);
+    const job = { state: "running", outcome: null, finishedAt: 0, done: null };
+    jobs.set(key, job);
+    job.done = (lines.get(task) ?? Promise.resolve()).then(async () => {
+      try {
+        await open(task);
+        const session = running.get(task);
+        if (!session)
+          throw new Error("Chrome stopped before the action ran. Try the action again.");
+        const result = await act(`ws://127.0.0.1:${session.port}${session.wsPath}`, input);
+        touch(session);
+        job.outcome = { ok: true, ...result };
+      } catch (error) {
+        job.outcome = {
+          ok: false,
+          error:
+            error?.status === 503
+              ? `All ${config.max} Grok box browsers are busy. Try again shortly.`
+              : String(error?.message ?? error),
+        };
+      }
+      job.state = "done";
+      job.finishedAt = now();
+      if (lines.get(task) === job.done) lines.delete(task);
+    });
+    lines.set(task, job.done);
+    return job;
+  }
+
+  /** The action's result, once it has one or `waitMs` is over. */
+  async function result(job, waitMs) {
+    if (job.state !== "done" && waitMs > 0) {
+      let timer;
+      await Promise.race([
+        job.done,
+        new Promise((resolve) => (timer = setTimeout(resolve, waitMs))),
+      ]);
+      clearTimeout(timer);
+    }
+    return job.state === "done" ? { state: "done", outcome: job.outcome } : { state: "running" };
+  }
+
   function sweep() {
+    for (const [key, job] of jobs)
+      if (job.state === "done" && now() - job.finishedAt > actionKeepMs) jobs.delete(key);
     for (const session of running.values())
       if (now() - session.lastActive > config.idleMs) void stopTask(session.task, "idle");
     for (const [task, entry] of Object.entries(state.tasks)) {
@@ -747,11 +1121,11 @@ export function createBroker(config, deps = {}) {
     response.end(text);
   }
 
-  async function readBody(request) {
+  async function readBody(request, limit = 4096) {
     let text = "";
     for await (const chunk of request) {
       text += chunk;
-      if (text.length > 4096) throw Object.assign(new Error("body too large"), { status: 413 });
+      if (text.length > limit) throw Object.assign(new Error("body too large"), { status: 413 });
     }
     return text ? JSON.parse(text) : {};
   }
@@ -795,6 +1169,9 @@ export function createBroker(config, deps = {}) {
   async function handle(request, response) {
     const url = new URL(request.url ?? "/", "http://broker");
     const secret = SECRET_PATH.exec(url.pathname);
+    const authorized = bearerMatches(request.headers.authorization, token);
+    // Only a caller on the tailnet knows the token or a session's path: the relay connection works.
+    if (authorized || (secret && bySecret.has(secret[1]))) deps.heard?.();
     if (secret) {
       const session = bySecret.get(secret[1]);
       if (!session) return json(response, 404, { error: "unknown_session" });
@@ -809,13 +1186,22 @@ export function createBroker(config, deps = {}) {
         max: config.max,
         ...deps.vitals?.(),
       });
-    if (!bearerMatches(request.headers.authorization, token))
-      return json(response, 401, { error: "unauthorized" });
+    if (!authorized) return json(response, 401, { error: "unauthorized" });
     if (request.method === "GET" && url.pathname === "/v1/sessions")
       return json(response, 200, { sessions: list() });
-    const route = /^\/v1\/sessions(?:\/([^/]+))?(?:\/(release|retire))?$/.exec(url.pathname);
+    const route = /^\/v1\/sessions(?:\/([^/]+))?(?:\/(release|retire|actions))?$/.exec(
+      url.pathname,
+    );
     if (!route) return json(response, 404, { error: "not_found" });
     const [, task, action] = route;
+    if (request.method === "POST" && task && action === "actions") {
+      const body = await readBody(request, 262_144);
+      if (!TASK.test(task)) throw refusal("task must be lowercase letters, digits and hyphens");
+      if (typeof body.id !== "string" || !ACTION_ID.test(body.id))
+        throw refusal("id must be 8 to 64 letters, digits, hyphens or underscores");
+      const waitMs = Math.max(0, Math.min(actionWaitMs, Math.trunc(Number(body.wait_ms) || 0)));
+      return json(response, 200, await result(submit(task, body.id, body.action), waitMs));
+    }
     if (request.method === "POST" && !task) {
       const body = await readBody(request);
       return json(response, 200, await open(body.task, body.reconnect === true));
@@ -848,6 +1234,7 @@ export function createBroker(config, deps = {}) {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       return;
     }
+    deps.heard?.();
     if (socket.destroyed) return;
     touch(session);
     const upstream = net.connect(session.port, "127.0.0.1", () => {
@@ -909,7 +1296,11 @@ async function main() {
     );
   const keeper = tailnetKeeper(config.home, config.port, { log });
   const startedAt = Date.now();
-  const broker = createBroker(config, { log, vitals: () => ({ startedAt, ...keeper.vitals }) });
+  const broker = createBroker(config, {
+    log,
+    vitals: () => ({ startedAt, ...keeper.vitals }),
+    heard: () => keeper.heard(),
+  });
   const keeping = setInterval(() => void keeper.tick(), keeperEveryMs);
   const heartbeat = heartbeatSettings(config.home, path.resolve(process.argv[1]));
   let pulseTimer;

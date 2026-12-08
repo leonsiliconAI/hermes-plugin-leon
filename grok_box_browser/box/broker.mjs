@@ -312,6 +312,8 @@ export function tailnetKeeper(home, port, deps = {}) {
       vitals.thaws++;
       vitals.lastThawAt = last;
       missing = 0;
+      // A caller that is using the box keeps waking it: after a freeze this long none is waited for.
+      if (gap > holdLimitMs) heldUntil = 0;
       return request(`thawed after ${Math.round(gap / 1000)} s`);
     }
     if (working) return working;

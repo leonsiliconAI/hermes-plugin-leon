@@ -144,6 +144,9 @@ const keeperEveryMs = 1_000;
 const holdLimitMs = 60_000;
 const silentEveryMs = 60_000;
 const silentTries = 3;
+// After a new tailscaled the caller's own has to find it again, which took 2 to 3 seconds
+// (2026-12-08). It is given this long before its silence counts.
+const startGraceMs = 30_000;
 // up.sh may be starting tailscaled at this moment: only one that stays gone is started again.
 const missingTicks = 15;
 
@@ -294,7 +297,7 @@ export function tailnetKeeper(home, port, deps = {}) {
         .finally(() => {
           working = null;
           // Nobody could call during the start: the caller's time begins again.
-          if (heldUntil) heldUntil = now() + holdMs;
+          if (heldUntil) heldUntil = now() + Math.max(holdMs, startGraceMs);
           const next = queued;
           queued = null;
           if (next) request(next);

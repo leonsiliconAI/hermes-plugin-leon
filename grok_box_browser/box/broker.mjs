@@ -788,9 +788,9 @@ async function tabAction(command, input) {
  * from Chrome and leaves the tab open. The connection is loopback, so a frozen sandbox or a lost
  * tailnet connection stops no action halfway.
  */
-// What an agent is told with its next action after its Chrome ended without being asked to.
+// What an agent is told with its next action after its Chrome stopped without its asking.
 const LOST =
-  "Chrome in the cloud computer ended by itself and has been started again. Its tabs are gone, and so is anything typed and not submitted. Logins are kept. Tab ids and refs from before no longer work: open the page again and take a fresh snapshot.";
+  "Chrome in the cloud computer stopped and has been started again since this task's last browser action. Its tabs are gone, and so is anything typed and not submitted. Logins are kept. Tab ids and refs from before no longer work: open the page again and take a fresh snapshot.";
 
 const GONE =
   /No node (?:found )?(?:for|with) given (?:backend )?id|does not belong to the document|Could not find node with given id|Node is detached from document|Node does not have a layout object|Cannot find context with specified id/;
@@ -882,6 +882,10 @@ export function createBroker(config, deps = {}) {
   const stateFile = path.join(config.home, "state.json");
   const profiles = path.join(config.home, "profiles");
   const state = deps.state ?? readState(stateFile);
+  // A broker before 1.5.0 stopped its Chromes at shutdown without a word. A task it used in its
+  // last two minutes had one open.
+  for (const entry of Object.values(state.tasks))
+    if (!entry.retiredAt && now() - (entry.lastUsed ?? 0) < 120_000) entry.lostAt ??= now();
   const running = new Map(); // task -> session
   const bySecret = new Map(); // secret -> session
   const starting = new Map(); // task -> Promise<session>
@@ -951,7 +955,10 @@ export function createBroker(config, deps = {}) {
       stopping.delete(task);
     });
     stopping.set(task, stopped);
-    record(task).lastUsed = now();
+    const entry = record(task);
+    entry.lastUsed = now();
+    // The agent did not ask for this stop: its next action is told that its tabs are gone.
+    if (reason !== "retired" && reason !== "requested") entry.lostAt = now();
     save();
     log("info", "chrome stopped", { task, reason });
     return stopped.then(() => true);
@@ -1029,9 +1036,7 @@ export function createBroker(config, deps = {}) {
     bySecret.set(session.secret, session);
     handle.exited?.then((exit) => {
       if (running.get(task) !== session) return;
-      // Nobody here stopped it. The task's next action is told that its tabs are gone, and the log
-      // keeps what may tell why.
-      record(task).lostAt = now();
+      // Nobody here stopped it: the log keeps what may tell why.
       log("warn", "chrome ended by itself", {
         task,
         code: exit?.code ?? null,
@@ -1090,7 +1095,8 @@ export function createBroker(config, deps = {}) {
     const job = { state: "running", outcome: null, finishedAt: 0, done: null };
     jobs.set(key, job);
     job.done = (lines.get(task) ?? Promise.resolve()).then(async () => {
-      // The task's Chrome ended by itself since its last action: this action's result says so, once.
+      // The task's Chrome stopped without its asking since its last action: this action's result
+      // says so, once.
       let lost = false;
       try {
         await open(task);
@@ -1099,7 +1105,10 @@ export function createBroker(config, deps = {}) {
           throw new Error("Chrome stopped before the action ran. Try the action again.");
         const entry = record(task);
         lost = Boolean(entry.lostAt);
-        delete entry.lostAt;
+        if (lost) {
+          delete entry.lostAt;
+          save();
+        }
         const result = await act(`ws://127.0.0.1:${session.port}${session.wsPath}`, input);
         touch(session);
         job.outcome = { ok: true, ...result, ...(lost ? { notice: LOST } : {}) };

@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.6.0";
+export const VERSION = "1.6.1";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -957,6 +957,40 @@ function devtools(wsUrl, WebSocketImpl = globalThis.WebSocket) {
   };
 }
 
+/**
+ * Run on the element about to be clicked: counts the mouse events that reach its page, so a click
+ * Chrome accepted and the page never got can be told from one that arrived. (Seen in the cloud
+ * computer on 2026-12-08: a click sent in the instant after a thaw was answered and did nothing.)
+ * `active` is Chrome's own record of input in the last seconds, which a page cannot hide by
+ * stopping the events before they reach these listeners.
+ */
+const WATCH_CLICK = `function () {
+  const view = this.ownerDocument.defaultView;
+  const types = ["mousedown", "mouseup", "click"];
+  const seen = { mousedown: 0, mouseup: 0, click: 0 };
+  const disabled = Boolean(this.closest && this.closest(":disabled"));
+  const note = (event) => { if (event.isTrusted) seen[event.type] += 1; };
+  for (const type of types) view.addEventListener(type, note, true);
+  return {
+    read: () => ({ ...seen, disabled, active: Boolean(view.navigator.userActivation && view.navigator.userActivation.isActive) }),
+    stop: () => { for (const type of types) view.removeEventListener(type, note, true); return true; },
+  };
+}`;
+
+/** Carries what a repeated click saw out of the action, where the agent's answer does not show it. */
+export const CLICK_REPEATED = Symbol("click repeated");
+
+/**
+ * Whether a click that Chrome accepted has not reached the page, in part or at all: no click
+ * event, and the press or the release missing. A disabled control receives nothing by design,
+ * and a page that Chrome says had input is not clicked again whatever its listeners saw.
+ */
+export function clickMissing(seen) {
+  if (!seen || seen.disabled || seen.click > 0) return false;
+  if (seen.mousedown > 0) return seen.mouseup === 0;
+  return !seen.active;
+}
+
 async function actionElement(command, input) {
   if (input.ref !== undefined) return { backendNodeId: input.ref };
   const { root } = await command("DOM.getDocument");
@@ -1014,9 +1048,45 @@ async function tabAction(command, input) {
       });
       if (!result.value) throw new Error("The element cannot be clicked. Take a fresh snapshot.");
       const position = { ...result.value, button: "left", clickCount: 1 };
-      await command("Input.dispatchMouseEvent", { type: "mousePressed", ...position });
-      await command("Input.dispatchMouseEvent", { type: "mouseReleased", ...position });
-      return {};
+      const press = () =>
+        command("Input.dispatchMouseEvent", { type: "mousePressed", ...position });
+      const release = () =>
+        command("Input.dispatchMouseEvent", { type: "mouseReleased", ...position });
+      // The page says what it received. Without a watcher (Chrome gave none) the click is sent once.
+      const watcher = await command("Runtime.callFunctionOn", {
+        objectId: object.objectId,
+        functionDeclaration: WATCH_CLICK,
+      }).then(
+        (answer) => answer?.result?.objectId,
+        () => undefined,
+      );
+      const ask = (name) =>
+        command("Runtime.callFunctionOn", {
+          objectId: watcher,
+          functionDeclaration: `function () { return this.${name}(); }`,
+          returnByValue: true,
+        }).then(
+          (answer) => answer?.result?.value ?? null,
+          // The page has gone elsewhere, which the click did.
+          () => null,
+        );
+      await press();
+      await release();
+      if (!watcher) return {};
+      let note;
+      let first = await ask("read");
+      if (clickMissing(first)) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        first = await ask("read");
+      }
+      if (clickMissing(first)) {
+        if (!first.mousedown) await press();
+        await release();
+        note = { first, second: await ask("read") };
+      }
+      await ask("stop");
+      command("Runtime.releaseObject", { objectId: watcher }).catch(() => {});
+      return note ? { [CLICK_REPEATED]: note } : {};
     }
     case "type":
       await command("DOM.focus", await actionElement(command, input));
@@ -1370,7 +1440,12 @@ export function createBroker(config, deps = {}) {
           delete entry.lostAt;
           save();
         }
-        const result = await act(`ws://127.0.0.1:${session.port}${session.wsPath}`, input);
+        const { [CLICK_REPEATED]: repeated, ...result } = await act(
+          `ws://127.0.0.1:${session.port}${session.wsPath}`,
+          input,
+        );
+        if (repeated)
+          log("warn", "click did not reach the page and was sent again", { task, ...repeated });
         touch(session);
         job.outcome = { ok: true, ...result, ...(lost ? { notice: LOST } : {}) };
       } catch (error) {

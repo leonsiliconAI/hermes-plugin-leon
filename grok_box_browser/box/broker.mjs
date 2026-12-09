@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.6.1";
+export const VERSION = "1.6.2";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -658,7 +658,15 @@ export function chromeLauncher(config, log) {
       processes.push({ child, closed });
       return closed;
     }
-    const env = { ...process.env };
+    // Chrome aborts when a D-Bus bus it is connected to goes away ("D-Bus connection was
+    // disconnected. Aborting."), and the session bus here belongs to the sandbox's desktop, which
+    // the provider restarts: every Chrome ended in the same instant, nine times from 2026-11-29 to
+    // 2026-12-09. A Chrome that never connected to a bus has none to lose, and needs none.
+    const env = {
+      ...process.env,
+      DBUS_SESSION_BUS_ADDRESS: "disabled:",
+      DBUS_SYSTEM_BUS_ADDRESS: "disabled:",
+    };
     if (!config.headless) {
       // A display a crashed run left behind keeps its lock file; Xvfb refuses to start over it.
       for (const lock of [`/tmp/.X${display}-lock`, `/tmp/.X11-unix/X${display}`])

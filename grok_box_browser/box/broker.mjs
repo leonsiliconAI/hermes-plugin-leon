@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.8.0";
+export const VERSION = "1.9.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -913,6 +913,7 @@ function devtools(wsUrl, WebSocketImpl = globalThis.WebSocket) {
   if (typeof WebSocketImpl !== "function") throw new Error("this runtime has no WebSocket client");
   const socket = new WebSocketImpl(wsUrl);
   const pending = new Map();
+  const listeners = new Map();
   let next = 0;
   let failure;
   let sessionId;
@@ -935,6 +936,12 @@ function devtools(wsUrl, WebSocketImpl = globalThis.WebSocket) {
     } catch {
       return;
     }
+    if (message.method) {
+      try {
+        listeners.get(message.method)?.(message.params ?? {});
+      } catch {}
+      return;
+    }
     const settle = pending.get(message.id);
     if (!settle) return;
     pending.delete(message.id);
@@ -942,6 +949,10 @@ function devtools(wsUrl, WebSocketImpl = globalThis.WebSocket) {
   };
   return {
     opened,
+    /** Calls `handler` with the parameters of each event of this kind Chrome sends. */
+    on(method, handler) {
+      listeners.set(method, handler);
+    },
     /** Sends the commands that follow to one tab. */
     attach(id) {
       sessionId = id;
@@ -999,6 +1010,50 @@ export function clickMissing(seen) {
   return !seen.active;
 }
 
+/** How long after a click or a key the page is watched for what it sends to a site. */
+const SENT_WATCH_MS = 250;
+const READS = /^(?:GET|HEAD|OPTIONS)$/i;
+/** Requests a browser makes by itself or for statistics: not what a click meant to send. */
+const QUIET = new Set(["Ping", "CSPViolationReport", "Preflight"]);
+
+/**
+ * Starts noting what the tab sends to sites that is not a plain read: a request other than GET
+ * (a form, a save, a payment) or a WebSocket message. The function it returns waits until
+ * `SENT_WATCH_MS` after `since` and gives what was noted, as "POST host" lines. An action that
+ * sent something is not carried out a second time when the sandbox comes back without it: the
+ * site may have had it once already. Without events (a Chrome that refuses or does not answer)
+ * it notes nothing and does not wait.
+ */
+async function sends(command, on) {
+  const sent = [];
+  const note = (line) => {
+    if (sent.length < 4 && !sent.includes(line)) sent.push(line);
+  };
+  // A Chrome that does not answer this is clicked all the same, a second later.
+  const watching =
+    typeof on === "function" &&
+    (await Promise.race([
+      command("Network.enable").then(
+        () => true,
+        () => false,
+      ),
+      new Promise((resolve) => setTimeout(resolve, 1_000, false)),
+    ]));
+  if (watching) {
+    on("Network.requestWillBeSent", ({ request, type }) => {
+      if (!request?.method || READS.test(request.method) || QUIET.has(type)) return;
+      const host = URL.canParse(request.url ?? "") ? new URL(request.url).host : "";
+      note(`${String(request.method).toUpperCase().slice(0, 10)} ${host.slice(0, 80) || "a site"}`);
+    });
+    on("Network.webSocketFrameSent", () => note("a WebSocket message"));
+  }
+  return async (since) => {
+    const left = watching ? SENT_WATCH_MS - (Date.now() - since) : 0;
+    if (left > 0) await new Promise((resolve) => setTimeout(resolve, left));
+    return sent.length ? { sent: [...sent] } : {};
+  };
+}
+
 /** Marks a snapshot taken again by this program after the page it is of was opened again. */
 const RETAKEN = Symbol("snapshot taken again");
 
@@ -1027,7 +1082,7 @@ async function actionElement(command, input) {
   return { nodeId: nodeIds[0] };
 }
 
-async function tabAction(command, input) {
+async function tabAction(command, input, on) {
   switch (input.action) {
     case "navigate": {
       const started = Date.now();
@@ -1102,9 +1157,11 @@ async function tabAction(command, input) {
           // The page has gone elsewhere, which the click did.
           () => null,
         );
+      const sent = await sends(command, on);
       await press();
       await release();
-      if (!watcher) return {};
+      const released = Date.now();
+      if (!watcher) return sent(released);
       let note;
       let first = await ask("read");
       if (clickMissing(first)) {
@@ -1121,7 +1178,7 @@ async function tabAction(command, input) {
       }
       await ask("stop");
       command("Runtime.releaseObject", { objectId: watcher }).catch(() => {});
-      return note ? { [CLICK_REPEATED]: note } : {};
+      return { ...(note ? { [CLICK_REPEATED]: note } : {}), ...(await sent(released)) };
     }
     case "type":
       await command("DOM.focus", await actionElement(command, input));
@@ -1133,13 +1190,14 @@ async function tabAction(command, input) {
         code: input.key,
         windowsVirtualKeyCode: KEY_CODES[input.key],
       };
+      const sent = await sends(command, on);
       await command("Input.dispatchKeyEvent", {
         type: "keyDown",
         ...event,
         text: input.key === "Enter" ? "\r" : undefined,
       });
       await command("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-      return {};
+      return sent(Date.now());
     }
     default:
       throw new Error("Choose a supported tab action.");
@@ -1191,6 +1249,23 @@ const STALE =
 
 const SUM = /^[0-9a-f]{16}$/;
 
+/** One "POST host" line of what an action sent, as a caller may say it. */
+const SENT = /^[\w .:[\]-]{1,100}$/;
+
+/**
+ * Said when an action the computer went back over had sent something to a site: carried out
+ * again, a form would be sent twice. `redone` are the actions before it that were carried out
+ * again, `rest` the ones after it that were not either.
+ */
+const heldBack = (redone, held) =>
+  `The cloud computer came back from a pause as it was a few seconds earlier${
+    redone.length
+      ? `. Of your last actions, the first ${redone.length} (${redone.join(", ")}) ${redone.length === 1 ? "was" : "were"} carried out again`
+      : ""
+  }. Your ${held.action} before the pause had sent data to a site (${held.sent.join(", ")}), so it was not carried out again${
+    held.rest.length ? `, nor was what followed it (${held.rest.join(", ")})` : ""
+  }: the page is as it was before that ${held.action}, and the site may already have what it sent. Take a snapshot and check whether it went through. Repeat it only if it did not.`;
+
 const GONE =
   /No node (?:found )?(?:for|with) given (?:backend )?id|does not belong to the document|Could not find node with given id|Node is detached from document|Node does not have a layout object|Cannot find context with specified id/;
 
@@ -1231,7 +1306,8 @@ export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLim
       flatten: true,
     });
     chrome.attach(sessionId);
-    const result = await tabAction(command, input).catch((error) => {
+    const on = (method, handler) => chrome.on(method, handler);
+    const result = await tabAction(command, input, on).catch((error) => {
       // Chrome has several ways of saying that it no longer has the element. The agent needs one.
       if (GONE.test(String(error?.message)))
         throw new Error(
@@ -1248,8 +1324,8 @@ export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLim
 
 /**
  * What an action request says came before it, checked: at most sixteen earlier actions, each with
- * the snapshot its ref is from (`from`) or what it showed as a snapshot (`sum`), and the snapshot
- * the new action's own ref is from.
+ * the snapshot its ref is from (`from`), what it showed as a snapshot (`sum`) or what it sent to
+ * a site (`sent`), and the snapshot the new action's own ref is from.
  */
 function followed(body) {
   if (typeof body.epoch !== "string" || !Array.isArray(body.after)) return null;
@@ -1267,6 +1343,9 @@ function followed(body) {
         action: earlier.action,
         from: id(earlier.from),
         sum: typeof earlier.sum === "string" && SUM.test(earlier.sum) ? earlier.sum : undefined,
+        sent: Array.isArray(earlier.sent)
+          ? earlier.sent.filter((line) => typeof line === "string" && SENT.test(line)).slice(0, 4)
+          : [],
       },
     ];
   });
@@ -1534,6 +1613,7 @@ export function createBroker(config, deps = {}) {
       // The task's Chrome stopped without its asking since its last action: this action's result
       // says so, once.
       let lost = false;
+      let held = null;
       const redone = [];
       try {
         await open(task);
@@ -1564,6 +1644,19 @@ export function createBroker(config, deps = {}) {
           jobs.set(`${task}/${earlier.id}`, again);
           finished.set(`${task}/${earlier.id}`, now());
           const kind = earlier.action.action;
+          // An action that sent something to a site is not carried out a second time, and
+          // nothing after it can be: the page it acted on is not there.
+          if (held || (CHANGES.has(kind) && earlier.sent.length)) {
+            again.outcome = {
+              ok: false,
+              error: "This action was undone by a pause of the cloud computer.",
+            };
+            if (!held) held = { action: kind, sent: earlier.sent, rest: [] };
+            else if (CHANGES.has(kind)) held.rest.push(kind);
+            // A snapshot of a page that is not there: its refs are not to be used.
+            else if (kind === "snapshot") misfit.set(`${task}/${earlier.id}`, now());
+            continue;
+          }
           if (!CHANGES.has(kind)) {
             again.outcome = { ok: false, error: "This action's result was not kept." };
             if (kind !== "snapshot") continue;
@@ -1606,6 +1699,12 @@ export function createBroker(config, deps = {}) {
             task,
             forgotten: undone.length,
             redone,
+            ...(held ? { held: held.action, sent: held.sent, notRedone: held.rest } : {}),
+          });
+        // What the agent does next was decided on a page that is not there: it looks first.
+        if (held && CHANGES.has(input.action))
+          throw new Error(`${heldBack(redone, held)} This action was not carried out.`, {
+            cause: "went back",
           });
         if (input.ref !== undefined && !fits(follows?.from)) throw new Error(STALE);
         const { [CLICK_REPEATED]: repeated, ...result } = await act(chrome, input);
@@ -1621,7 +1720,13 @@ export function createBroker(config, deps = {}) {
         job.outcome = {
           ok: true,
           ...result,
-          ...(lost ? { notice: LOST } : redone.length ? { notice: wentBack(redone) } : {}),
+          ...(lost
+            ? { notice: LOST }
+            : held
+              ? { notice: heldBack(redone, held) }
+              : redone.length
+                ? { notice: wentBack(redone) }
+                : {}),
         };
       } catch (error) {
         const message =

@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.9.0";
+export const VERSION = "1.9.1";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -1054,9 +1054,6 @@ async function sends(command, on) {
   };
 }
 
-/** Marks a snapshot taken again by this program after the page it is of was opened again. */
-const RETAKEN = Symbol("snapshot taken again");
-
 /**
  * What a snapshot showed, in a few characters: every element's ref, role and name, in order. Two
  * snapshots with the same sum gave the same refs to the same elements.
@@ -1093,9 +1090,11 @@ async function tabAction(command, input, on) {
       if (errorText) throw new Error(errorText);
       return { requested_url: input.url };
     }
-    case "snapshot": {
-      // Taken again after the page was opened again: the first one saw a page that had loaded.
-      for (let tries = input[RETAKEN] ? 30 : 0; tries > 0; tries--) {
+    // Not an agent's action (`checkAction` refuses it): after this program opened a page again,
+    // it waits here until the page has loaded, as it had when the agent went on. Seen 2026-12-09:
+    // the agent's snapshot right after a navigation carried out again showed an empty page.
+    case "settle": {
+      for (let tries = 30; tries > 0; tries--) {
         const { result } = await command("Runtime.evaluate", {
           expression: "document.readyState",
           returnByValue: true,
@@ -1103,6 +1102,9 @@ async function tabAction(command, input, on) {
         if (result?.value === "complete") break;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
+      return {};
+    }
+    case "snapshot": {
       const { nodes } = await command("Accessibility.getFullAXTree");
       const snapshot = nodes.flatMap(({ ignored, role, name, backendDOMNodeId }) => {
         if (ignored || !role?.value || role.value === "InlineTextBox") return [];
@@ -1638,7 +1640,6 @@ export function createBroker(config, deps = {}) {
           (from === undefined
             ? undone.length === 0
             : known(from) && !misfit.has(`${task}/${from}`));
-        let reopened = false;
         for (const earlier of undone) {
           const again = { state: "done", outcome: null, finishedAt: now(), done: null };
           jobs.set(`${task}/${earlier.id}`, again);
@@ -1662,10 +1663,7 @@ export function createBroker(config, deps = {}) {
             if (kind !== "snapshot") continue;
             // Taken again, in its place among the others, Chrome hands out the same element ids
             // again. Whether it did is in the sum: the caller has the first one's.
-            const retaken = await act(
-              chrome,
-              reopened ? { ...earlier.action, [RETAKEN]: true } : earlier.action,
-            ).catch(() => null);
+            const retaken = await act(chrome, earlier.action).catch(() => null);
             if (!earlier.sum || retaken?.sum !== earlier.sum) {
               misfit.set(`${task}/${earlier.id}`, now());
               log("info", "the computer went back, and a snapshot taken again shows another page", {
@@ -1679,7 +1677,12 @@ export function createBroker(config, deps = {}) {
             const { [CLICK_REPEATED]: _seen, ...redo } = await act(chrome, earlier.action);
             again.outcome = { ok: true, ...redo };
             redone.push(kind);
-            reopened ||= kind === "navigate" || kind === "new_tab";
+            // What comes next was sent when the page had loaded.
+            if (kind === "navigate" || kind === "new_tab")
+              await act(chrome, {
+                action: "settle",
+                tab_id: redo.tab_id ?? earlier.action.tab_id,
+              }).catch(() => {});
           } catch (error) {
             again.outcome = { ok: false, error: String(error?.message ?? error) };
             log("warn", "the computer went back, and an action could not be carried out again", {

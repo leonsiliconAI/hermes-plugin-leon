@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.6.2";
+export const VERSION = "1.7.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -1128,8 +1128,32 @@ async function tabAction(command, input) {
  * tailnet connection stops no action halfway.
  */
 // What an agent is told with its next action after its Chrome stopped without its asking.
+/** How long an answered action's id is known: a caller names its last ones for half this long. */
+const FINISHED_KEEP_MS = 12 * 3_600_000;
+
 const LOST =
   "Chrome in the cloud computer stopped and has been started again since this task's last browser action. Its tabs are gone, and so is anything typed and not submitted. Logins are kept. Tab ids and refs from before no longer work: open the page again and take a fresh snapshot.";
+
+/**
+ * This process, to a caller: an action answered by another process is not one this one forgot.
+ * It lives through a freeze, and so does not change when the computer comes back in an older state.
+ */
+const EPOCH = randomBytes(6).toString("hex");
+
+/** Actions that change the page or the tabs: the ones carried out again when the computer went back. */
+const CHANGES = new Set(["navigate", "click", "type", "press", "new_tab", "close_tab"]);
+
+/**
+ * Said with the first action after the computer came back in an older state. Measured 2026-12-09:
+ * a hibernation takes its snapshot a few seconds before the computer stops, and an action answered
+ * in between is undone by the thaw, in the page and in this program's memory alike.
+ */
+const wentBack = (actions) =>
+  `The cloud computer came back from a pause as it was a few seconds earlier, before your last ${
+    actions.length === 1 ? "action" : `${actions.length} actions`
+  } (${actions.join(", ")}). ${
+    actions.length === 1 ? "It has" : "They have"
+  } been carried out again. If one sent something (a form, a message, a payment), check that it was not sent twice.`;
 
 const GONE =
   /No node (?:found )?(?:for|with) given (?:backend )?id|does not belong to the document|Could not find node with given id|Node is detached from document|Node does not have a layout object|Cannot find context with specified id/;
@@ -1186,6 +1210,21 @@ export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLim
   }
 }
 
+/** What an action request says came before it, checked: at most eight earlier actions. */
+function followed(body) {
+  if (typeof body.epoch !== "string" || !Array.isArray(body.after)) return null;
+  const after = body.after.slice(-8).filter((earlier) => {
+    if (typeof earlier?.id !== "string" || !ACTION_ID.test(earlier.id)) return false;
+    try {
+      checkAction(earlier.action);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  return { epoch: body.epoch, after };
+}
+
 function readState(file) {
   try {
     const state = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -1233,6 +1272,7 @@ export function createBroker(config, deps = {}) {
   const reconnectTasks = new Map();
   const jobs = new Map(); // `${task}/${id}` -> an action that is running or whose result is kept
   const lines = new Map(); // task -> its last action: a task's actions run one at a time
+  const finished = new Map(); // `${task}/${id}` -> when: answered actions, known longer than their results
   const removing = new Map(); // task -> its old profile being deleted, which a new one waits for
   for (const [task, entry] of Object.entries(state.tasks)) {
     if (
@@ -1429,7 +1469,12 @@ export function createBroker(config, deps = {}) {
    * The caller chooses the id and may send it again whenever an answer was lost: the action runs
    * once, and its result waits here to be collected.
    */
-  function submit(task, id, input) {
+  /**
+   * `follows` names the task's earlier actions the caller already has answers for, and the process
+   * that gave them. One this process has no memory of was undone when the computer came back in an
+   * older state: it is carried out again first, under its id, and the action's result says so.
+   */
+  function submit(task, id, input, follows) {
     const key = `${task}/${id}`;
     const known = jobs.get(key);
     if (known) return known;
@@ -1440,6 +1485,7 @@ export function createBroker(config, deps = {}) {
       // The task's Chrome stopped without its asking since its last action: this action's result
       // says so, once.
       let lost = false;
+      const redone = [];
       try {
         await open(task);
         const session = running.get(task);
@@ -1451,10 +1497,54 @@ export function createBroker(config, deps = {}) {
           delete entry.lostAt;
           save();
         }
-        const { [CLICK_REPEATED]: repeated, ...result } = await act(
-          `ws://127.0.0.1:${session.port}${session.wsPath}`,
-          input,
-        );
+        const chrome = `ws://127.0.0.1:${session.port}${session.wsPath}`;
+        // A Chrome that stopped has lost its tabs: there is nothing to carry out again on.
+        const undone =
+          !lost && follows?.epoch === EPOCH
+            ? follows.after.filter(
+                (earlier) =>
+                  !jobs.has(`${task}/${earlier.id}`) && !finished.has(`${task}/${earlier.id}`),
+              )
+            : [];
+        for (const earlier of undone) {
+          const again = { state: "done", outcome: null, finishedAt: now(), done: null };
+          jobs.set(`${task}/${earlier.id}`, again);
+          finished.set(`${task}/${earlier.id}`, now());
+          if (!CHANGES.has(earlier.action.action)) {
+            again.outcome = { ok: false, error: "This action's result was not kept." };
+            continue;
+          }
+          try {
+            const { [CLICK_REPEATED]: _seen, ...redo } = await act(chrome, earlier.action);
+            again.outcome = { ok: true, ...redo };
+            redone.push(earlier.action.action);
+          } catch (error) {
+            again.outcome = { ok: false, error: String(error?.message ?? error) };
+            log("warn", "the computer went back, and an action could not be carried out again", {
+              task,
+              redone,
+              failed: earlier.action.action,
+              error: redact(again.outcome.error).slice(0, 300),
+            });
+            throw new Error(
+              `${redone.length ? `${wentBack(redone)} ` : "The cloud computer came back from a pause as it was a few seconds earlier. "}An earlier ${earlier.action.action} could not be carried out again (${again.outcome.error}) Take a snapshot to see where the page is.`,
+              { cause: "went back" },
+            );
+          }
+        }
+        if (undone.length)
+          log("warn", "the computer went back: earlier actions carried out again", {
+            task,
+            forgotten: undone.length,
+            redone,
+          });
+        // Refs come from a snapshot of the page as it was before: after a second run of what came
+        // between, they may name other elements. The agent looks again first.
+        if (redone.length && input.ref !== undefined)
+          throw new Error(
+            "The refs of a snapshot from before may no longer fit: take a fresh snapshot, then go on.",
+          );
+        const { [CLICK_REPEATED]: repeated, ...result } = await act(chrome, input);
         if (repeated)
           log(
             repeated.second === undefined ? "info" : "warn",
@@ -1464,19 +1554,29 @@ export function createBroker(config, deps = {}) {
             { task, ...repeated },
           );
         touch(session);
-        job.outcome = { ok: true, ...result, ...(lost ? { notice: LOST } : {}) };
+        job.outcome = {
+          ok: true,
+          ...result,
+          ...(lost ? { notice: LOST } : redone.length ? { notice: wentBack(redone) } : {}),
+        };
       } catch (error) {
         const message =
           error?.status === 503
             ? `All ${config.max} Grok box browsers are busy. Try again shortly.`
             : String(error?.message ?? error);
+        const before = lost
+          ? LOST
+          : redone.length && error?.cause !== "went back"
+            ? wentBack(redone)
+            : "";
         job.outcome = {
           ok: false,
-          error: lost ? `${LOST} This action was not carried out: ${message}` : message,
+          error: before ? `${before} This action was not carried out: ${message}` : message,
         };
       }
       job.state = "done";
       job.finishedAt = now();
+      finished.set(key, job.finishedAt);
       if (lines.get(task) === job.done) lines.delete(task);
     });
     lines.set(task, job.done);
@@ -1499,6 +1599,7 @@ export function createBroker(config, deps = {}) {
   function sweep() {
     for (const [key, job] of jobs)
       if (job.state === "done" && now() - job.finishedAt > actionKeepMs) jobs.delete(key);
+    for (const [key, at] of finished) if (now() - at > FINISHED_KEEP_MS) finished.delete(key);
     for (const session of running.values())
       if (now() - session.lastActive > config.idleMs) void stopTask(session.task, "idle");
     for (const [task, entry] of Object.entries(state.tasks)) {
@@ -1620,7 +1721,8 @@ export function createBroker(config, deps = {}) {
       if (typeof body.id !== "string" || !ACTION_ID.test(body.id))
         throw refusal("id must be 8 to 64 letters, digits, hyphens or underscores");
       const waitMs = Math.max(0, Math.min(actionWaitMs, Math.trunc(Number(body.wait_ms) || 0)));
-      return json(response, 200, await result(submit(task, body.id, body.action), waitMs));
+      const job = submit(task, body.id, body.action, followed(body));
+      return json(response, 200, { ...(await result(job, waitMs)), epoch: EPOCH });
     }
     if (request.method === "POST" && !task) {
       const body = await readBody(request);

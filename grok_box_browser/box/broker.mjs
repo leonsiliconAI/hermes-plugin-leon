@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.7.0";
+export const VERSION = "1.8.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -999,6 +999,20 @@ export function clickMissing(seen) {
   return !seen.active;
 }
 
+/** Marks a snapshot taken again by this program after the page it is of was opened again. */
+const RETAKEN = Symbol("snapshot taken again");
+
+/**
+ * What a snapshot showed, in a few characters: every element's ref, role and name, in order. Two
+ * snapshots with the same sum gave the same refs to the same elements.
+ */
+export function snapshotSum(snapshot) {
+  return createHash("sha256")
+    .update(JSON.stringify(snapshot.map(({ ref, role, name }) => [ref, role, name ?? ""])))
+    .digest("hex")
+    .slice(0, 16);
+}
+
 async function actionElement(command, input) {
   if (input.ref !== undefined) return { backendNodeId: input.ref };
   const { root } = await command("DOM.getDocument");
@@ -1025,6 +1039,15 @@ async function tabAction(command, input) {
       return { requested_url: input.url };
     }
     case "snapshot": {
+      // Taken again after the page was opened again: the first one saw a page that had loaded.
+      for (let tries = input[RETAKEN] ? 30 : 0; tries > 0; tries--) {
+        const { result } = await command("Runtime.evaluate", {
+          expression: "document.readyState",
+          returnByValue: true,
+        }).catch(() => ({}));
+        if (result?.value === "complete") break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
       const { nodes } = await command("Accessibility.getFullAXTree");
       const snapshot = nodes.flatMap(({ ignored, role, name, backendDOMNodeId }) => {
         if (ignored || !role?.value || role.value === "InlineTextBox") return [];
@@ -1036,6 +1059,7 @@ async function tabAction(command, input) {
       return {
         snapshot: snapshot.slice(offset, end),
         next_offset: end < snapshot.length ? end : null,
+        sum: snapshotSum(snapshot),
       };
     }
     case "click": {
@@ -1155,6 +1179,18 @@ const wentBack = (actions) =>
     actions.length === 1 ? "It has" : "They have"
   } been carried out again. If one sent something (a form, a message, a payment), check that it was not sent twice.`;
 
+/**
+ * A ref is an element id Chrome handed out for a snapshot. One from a snapshot the computer went
+ * back over was never handed out in the Chrome that came back, or names another element there
+ * (measured 2026-12-09: the first click after a page's first snapshot could not be carried out
+ * again). So a ref is used only when its snapshot is known here, or was taken again and showed
+ * the same.
+ */
+const STALE =
+  "The snapshot this ref is from did not survive a pause of the cloud computer. Take a fresh snapshot, then go on.";
+
+const SUM = /^[0-9a-f]{16}$/;
+
 const GONE =
   /No node (?:found )?(?:for|with) given (?:backend )?id|does not belong to the document|Could not find node with given id|Node is detached from document|Node does not have a layout object|Cannot find context with specified id/;
 
@@ -1210,19 +1246,31 @@ export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLim
   }
 }
 
-/** What an action request says came before it, checked: at most eight earlier actions. */
+/**
+ * What an action request says came before it, checked: at most sixteen earlier actions, each with
+ * the snapshot its ref is from (`from`) or what it showed as a snapshot (`sum`), and the snapshot
+ * the new action's own ref is from.
+ */
 function followed(body) {
   if (typeof body.epoch !== "string" || !Array.isArray(body.after)) return null;
-  const after = body.after.slice(-8).filter((earlier) => {
-    if (typeof earlier?.id !== "string" || !ACTION_ID.test(earlier.id)) return false;
+  const id = (value) => (typeof value === "string" && ACTION_ID.test(value) ? value : undefined);
+  const after = body.after.slice(-16).flatMap((earlier) => {
+    if (!id(earlier?.id)) return [];
     try {
       checkAction(earlier.action);
-      return true;
     } catch {
-      return false;
+      return [];
     }
+    return [
+      {
+        id: earlier.id,
+        action: earlier.action,
+        from: id(earlier.from),
+        sum: typeof earlier.sum === "string" && SUM.test(earlier.sum) ? earlier.sum : undefined,
+      },
+    ];
   });
-  return { epoch: body.epoch, after };
+  return { epoch: body.epoch, after, from: id(body.from) };
 }
 
 function readState(file) {
@@ -1273,6 +1321,7 @@ export function createBroker(config, deps = {}) {
   const jobs = new Map(); // `${task}/${id}` -> an action that is running or whose result is kept
   const lines = new Map(); // task -> its last action: a task's actions run one at a time
   const finished = new Map(); // `${task}/${id}` -> when: answered actions, known longer than their results
+  const misfit = new Map(); // `${task}/${id}` -> when: snapshots whose refs are not to be used, see `STALE`
   const removing = new Map(); // task -> its old profile being deleted, which a new one waits for
   for (const [task, entry] of Object.entries(state.tasks)) {
     if (
@@ -1499,35 +1548,55 @@ export function createBroker(config, deps = {}) {
         }
         const chrome = `ws://127.0.0.1:${session.port}${session.wsPath}`;
         // A Chrome that stopped has lost its tabs: there is nothing to carry out again on.
-        const undone =
-          !lost && follows?.epoch === EPOCH
-            ? follows.after.filter(
-                (earlier) =>
-                  !jobs.has(`${task}/${earlier.id}`) && !finished.has(`${task}/${earlier.id}`),
-              )
-            : [];
+        const mine = !lost && follows?.epoch === EPOCH;
+        const known = (id) => jobs.has(`${task}/${id}`) || finished.has(`${task}/${id}`);
+        const undone = mine ? follows.after.filter((earlier) => !known(earlier.id)) : [];
+        // Whether a ref may be used: see `STALE`. A caller that does not say where a ref is from
+        // is believed, unless the computer has just gone back.
+        const fits = (from) =>
+          !mine ||
+          (from === undefined
+            ? undone.length === 0
+            : known(from) && !misfit.has(`${task}/${from}`));
+        let reopened = false;
         for (const earlier of undone) {
           const again = { state: "done", outcome: null, finishedAt: now(), done: null };
           jobs.set(`${task}/${earlier.id}`, again);
           finished.set(`${task}/${earlier.id}`, now());
-          if (!CHANGES.has(earlier.action.action)) {
+          const kind = earlier.action.action;
+          if (!CHANGES.has(kind)) {
             again.outcome = { ok: false, error: "This action's result was not kept." };
+            if (kind !== "snapshot") continue;
+            // Taken again, in its place among the others, Chrome hands out the same element ids
+            // again. Whether it did is in the sum: the caller has the first one's.
+            const retaken = await act(
+              chrome,
+              reopened ? { ...earlier.action, [RETAKEN]: true } : earlier.action,
+            ).catch(() => null);
+            if (!earlier.sum || retaken?.sum !== earlier.sum) {
+              misfit.set(`${task}/${earlier.id}`, now());
+              log("info", "the computer went back, and a snapshot taken again shows another page", {
+                task,
+              });
+            }
             continue;
           }
           try {
+            if (earlier.action.ref !== undefined && !fits(earlier.from)) throw new Error(STALE);
             const { [CLICK_REPEATED]: _seen, ...redo } = await act(chrome, earlier.action);
             again.outcome = { ok: true, ...redo };
-            redone.push(earlier.action.action);
+            redone.push(kind);
+            reopened ||= kind === "navigate" || kind === "new_tab";
           } catch (error) {
             again.outcome = { ok: false, error: String(error?.message ?? error) };
             log("warn", "the computer went back, and an action could not be carried out again", {
               task,
               redone,
-              failed: earlier.action.action,
+              failed: kind,
               error: redact(again.outcome.error).slice(0, 300),
             });
             throw new Error(
-              `${redone.length ? `${wentBack(redone)} ` : "The cloud computer came back from a pause as it was a few seconds earlier. "}An earlier ${earlier.action.action} could not be carried out again (${again.outcome.error}) Take a snapshot to see where the page is.`,
+              `${redone.length ? `${wentBack(redone)} ` : "The cloud computer came back from a pause as it was a few seconds earlier. "}An earlier ${kind} could not be carried out again (${again.outcome.error}) Take a snapshot to see where the page is.`,
               { cause: "went back" },
             );
           }
@@ -1538,12 +1607,7 @@ export function createBroker(config, deps = {}) {
             forgotten: undone.length,
             redone,
           });
-        // Refs come from a snapshot of the page as it was before: after a second run of what came
-        // between, they may name other elements. The agent looks again first.
-        if (redone.length && input.ref !== undefined)
-          throw new Error(
-            "The refs of a snapshot from before may no longer fit: take a fresh snapshot, then go on.",
-          );
+        if (input.ref !== undefined && !fits(follows?.from)) throw new Error(STALE);
         const { [CLICK_REPEATED]: repeated, ...result } = await act(chrome, input);
         if (repeated)
           log(
@@ -1600,6 +1664,7 @@ export function createBroker(config, deps = {}) {
     for (const [key, job] of jobs)
       if (job.state === "done" && now() - job.finishedAt > actionKeepMs) jobs.delete(key);
     for (const [key, at] of finished) if (now() - at > FINISHED_KEEP_MS) finished.delete(key);
+    for (const [key, at] of misfit) if (now() - at > FINISHED_KEEP_MS) misfit.delete(key);
     for (const session of running.values())
       if (now() - session.lastActive > config.idleMs) void stopTask(session.task, "idle");
     for (const [task, entry] of Object.entries(state.tasks)) {

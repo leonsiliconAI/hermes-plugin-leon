@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.9.1";
+export const VERSION = "1.9.2";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -1327,7 +1327,8 @@ export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLim
 /**
  * What an action request says came before it, checked: at most sixteen earlier actions, each with
  * the snapshot its ref is from (`from`), what it showed as a snapshot (`sum`) or what it sent to
- * a site (`sent`), and the snapshot the new action's own ref is from.
+ * a site (`sent`), the snapshot the new action's own ref is from, and whether the caller only
+ * asks (`ask`).
  */
 function followed(body) {
   if (typeof body.epoch !== "string" || !Array.isArray(body.after)) return null;
@@ -1351,7 +1352,7 @@ function followed(body) {
       },
     ];
   });
-  return { epoch: body.epoch, after, from: id(body.from) };
+  return { epoch: body.epoch, after, from: id(body.from), ask: body.ask === true };
 }
 
 function readState(file) {
@@ -1616,6 +1617,7 @@ export function createBroker(config, deps = {}) {
       // says so, once.
       let lost = false;
       let held = null;
+      let failed = null;
       const redone = [];
       try {
         await open(task);
@@ -1640,22 +1642,36 @@ export function createBroker(config, deps = {}) {
           (from === undefined
             ? undone.length === 0
             : known(from) && !misfit.has(`${task}/${from}`));
-        for (const earlier of undone) {
-          const again = { state: "done", outcome: null, finishedAt: now(), done: null };
-          jobs.set(`${task}/${earlier.id}`, again);
-          finished.set(`${task}/${earlier.id}`, now());
+        // A caller that asks by itself, with an action that changes nothing, whether the box
+        // still has the task's last actions (`ask`): what can be carried out again is. What
+        // cannot, or must not, stays unknown here with everything after it, so the agent's own
+        // next action finds it and is the one that is told and kept back.
+        const asked = follows?.ask === true && !CHANGES.has(input.action);
+        let left = 0;
+        for (const [index, earlier] of undone.entries()) {
           const kind = earlier.action.action;
-          // An action that sent something to a site is not carried out a second time, and
-          // nothing after it can be: the page it acted on is not there.
-          if (held || (CHANGES.has(kind) && earlier.sent.length)) {
+          const mark = `${task}/${earlier.id}`;
+          // An action that sent something to a site is not carried out a second time. Nothing
+          // after it can be, nor after one that could not be carried out again: the page it
+          // acted on is not there. It is known from here on, so no later action brings it back.
+          const stopped = held ?? failed;
+          const holds = Boolean(stopped) || (CHANGES.has(kind) && earlier.sent.length > 0);
+          if (holds && asked) {
+            left = undone.length - index;
+            break;
+          }
+          const again = { state: "done", outcome: null, finishedAt: now(), done: null };
+          jobs.set(mark, again);
+          finished.set(mark, now());
+          if (holds) {
             again.outcome = {
               ok: false,
               error: "This action was undone by a pause of the cloud computer.",
             };
-            if (!held) held = { action: kind, sent: earlier.sent, rest: [] };
-            else if (CHANGES.has(kind)) held.rest.push(kind);
+            if (!stopped) held = { action: kind, sent: earlier.sent, rest: [] };
+            else if (CHANGES.has(kind)) stopped.rest.push(kind);
             // A snapshot of a page that is not there: its refs are not to be used.
-            else if (kind === "snapshot") misfit.set(`${task}/${earlier.id}`, now());
+            else if (kind === "snapshot") misfit.set(mark, now());
             continue;
           }
           if (!CHANGES.has(kind)) {
@@ -1665,7 +1681,7 @@ export function createBroker(config, deps = {}) {
             // again. Whether it did is in the sum: the caller has the first one's.
             const retaken = await act(chrome, earlier.action).catch(() => null);
             if (!earlier.sum || retaken?.sum !== earlier.sum) {
-              misfit.set(`${task}/${earlier.id}`, now());
+              misfit.set(mark, now());
               log("info", "the computer went back, and a snapshot taken again shows another page", {
                 task,
               });
@@ -1684,18 +1700,30 @@ export function createBroker(config, deps = {}) {
                 tab_id: redo.tab_id ?? earlier.action.tab_id,
               }).catch(() => {});
           } catch (error) {
+            if (asked) {
+              jobs.delete(mark);
+              finished.delete(mark);
+              left = undone.length - index;
+              break;
+            }
             again.outcome = { ok: false, error: String(error?.message ?? error) };
-            log("warn", "the computer went back, and an action could not be carried out again", {
-              task,
-              redone,
-              failed: kind,
-              error: redact(again.outcome.error).slice(0, 300),
-            });
-            throw new Error(
-              `${redone.length ? `${wentBack(redone)} ` : "The cloud computer came back from a pause as it was a few seconds earlier. "}An earlier ${kind} could not be carried out again (${again.outcome.error}) Take a snapshot to see where the page is.`,
-              { cause: "went back" },
-            );
+            failed = { action: kind, error: again.outcome.error, rest: [] };
           }
+        }
+        if (failed) {
+          log("warn", "the computer went back, and an action could not be carried out again", {
+            task,
+            redone,
+            failed: failed.action,
+            notRedone: failed.rest,
+            error: redact(failed.error).slice(0, 300),
+          });
+          throw new Error(
+            `${redone.length ? `${wentBack(redone)} ` : "The cloud computer came back from a pause as it was a few seconds earlier. "}An earlier ${failed.action} could not be carried out again (${failed.error})${
+              failed.rest.length ? ` Nor was what followed it (${failed.rest.join(", ")}).` : ""
+            } Take a snapshot to see where the page is.`,
+            { cause: "went back" },
+          );
         }
         if (undone.length)
           log("warn", "the computer went back: earlier actions carried out again", {
@@ -1703,6 +1731,7 @@ export function createBroker(config, deps = {}) {
             forgotten: undone.length,
             redone,
             ...(held ? { held: held.action, sent: held.sent, notRedone: held.rest } : {}),
+            ...(left ? { leftForTheAgent: left } : {}),
           });
         // What the agent does next was decided on a page that is not there: it looks first.
         if (held && CHANGES.has(input.action))

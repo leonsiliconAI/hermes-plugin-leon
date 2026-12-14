@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.10.0";
+export const VERSION = "1.11.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -38,6 +38,7 @@ const ACTIONS = [
   "new_tab",
   "close_tab",
   "logins",
+  "screenshot",
 ];
 /** A site for `logins`: a host name of at least two labels, lower case. */
 const SITE = /^(?=.{1,253}$)[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
@@ -1138,6 +1139,15 @@ async function actionElement(command, input) {
 
 async function tabAction(command, input, on) {
   switch (input.action) {
+    // A picture of the tab as it is shown, for the agent to post where Leon can see it. Only the
+    // part of the page in the window: a whole long page would be many times the size.
+    case "screenshot": {
+      await command("Page.bringToFront").catch(() => {});
+      const { data } = await command("Page.captureScreenshot", { format: "jpeg", quality: 60 });
+      if (typeof data !== "string" || !data)
+        throw new Error("Chrome returned no picture of the tab.");
+      return { image: data, format: "jpeg" };
+    }
     case "navigate": {
       const started = Date.now();
       let { errorText } = await command("Page.navigate", { url: input.url });

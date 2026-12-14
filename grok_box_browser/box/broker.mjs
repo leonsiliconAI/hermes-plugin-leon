@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.9.2";
+export const VERSION = "1.10.0";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -28,7 +28,19 @@ const TASK = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SECRET_PATH = /^\/s\/([A-Za-z0-9_-]{24})(\/.*)?$/;
 const RECONNECT_PATH = /^\/r\/([A-Za-z0-9_-]{24})\/devtools\/browser\/current$/;
 const ACTION_ID = /^[A-Za-z0-9_-]{8,64}$/;
-const ACTIONS = ["tabs", "navigate", "snapshot", "click", "type", "press", "new_tab", "close_tab"];
+const ACTIONS = [
+  "tabs",
+  "navigate",
+  "snapshot",
+  "click",
+  "type",
+  "press",
+  "new_tab",
+  "close_tab",
+  "logins",
+];
+/** A site for `logins`: a host name of at least two labels, lower case. */
+const SITE = /^(?=.{1,253}$)[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
 const KEY_CODES = {
   Backspace: 8,
   Tab: 9,
@@ -396,6 +408,49 @@ export function seedCookies(text, now) {
   const data = JSON.parse(text);
   const list = Array.isArray(data) ? data : Array.isArray(data?.cookies) ? data.cookies : [];
   return list.map((cookie) => cookieParam(cookie, now)).filter(Boolean);
+}
+
+/**
+ * Whether a browser sends this cookie to `site` or to a host under it: a cookie of the site, of a
+ * host under it, or of a domain above it set for its subdomains (`.office.com` for
+ * `outlook.office.com`; a host-only `office.com` cookie is not sent there).
+ */
+export function cookieOfSite(cookie, site) {
+  const domain = cookie.domain.replace(/^\./, "").toLowerCase();
+  return (
+    domain === site ||
+    domain.endsWith(`.${site}`) ||
+    (cookie.domain.startsWith(".") && site.endsWith(`.${domain}`))
+  );
+}
+
+/**
+ * The `logins` action: Grok Bot's sign-ins as its browser holds them now, copied into a task's
+ * Chrome that is already open. Grok Bot's browser saves its cookies to the seed file every few
+ * seconds, and a new profile copies them once, so a login Grok Bot made after the task's Chrome
+ * was seeded reaches it only this way. Answers how many cookies and which hosts, never a value.
+ */
+export async function importLogins(wsUrl, input, readSeed, now, apply = applyCookies) {
+  const site = input.site?.toLowerCase();
+  let seeded;
+  try {
+    seeded = seedCookies(readSeed(), now / 1000);
+  } catch {
+    // A parse error can quote the file, which holds cookie values: say nothing of it.
+    throw new Error("Grok Bot's cookie file could not be read. Try logins again in a few seconds.");
+  }
+  const cookies = seeded.filter((cookie) => !site || cookieOfSite(cookie, site));
+  if (!cookies.length)
+    throw new Error(
+      site
+        ? `Grok Bot's browser holds no sign-in for ${site} yet. Ask Grok Bot to sign in to it (grok_bot_send), and call logins again once it says it is signed in.`
+        : "Grok Bot's browser holds no sign-ins yet.",
+    );
+  const applied = await apply(wsUrl, cookies);
+  if (!applied)
+    throw new Error("Chrome took none of Grok Bot's sign-in cookies. Try logins again.");
+  const hosts = [...new Set(cookies.map((cookie) => cookie.domain.replace(/^\./, "")))].sort();
+  return { logins: applied, sites: hosts.slice(0, 40) };
 }
 
 /**
@@ -886,7 +941,7 @@ function refusal(message) {
 export function checkAction(input) {
   if (!input || typeof input !== "object" || !ACTIONS.includes(input.action))
     throw refusal("Choose a supported browser action.");
-  for (const name of ["tab_id", "url", "selector", "text", "key"])
+  for (const name of ["tab_id", "url", "selector", "text", "key", "site"])
     if (input[name] !== undefined && typeof input[name] !== "string")
       throw refusal(`Pass ${name} as text.`);
   if ((input.text?.length ?? 0) > 100_000)
@@ -906,6 +961,8 @@ export function checkAction(input) {
   if (input.action === "press" && !Object.hasOwn(KEY_CODES, input.key ?? ""))
     throw refusal(`Choose a key from ${Object.keys(KEY_CODES).join(", ")}.`);
   if (input.action === "close_tab" && !input.tab_id) throw refusal("Pass the tab_id to close.");
+  if (input.action === "logins" && input.site !== undefined && !SITE.test(input.site.toLowerCase()))
+    throw refusal("Pass site as a host name, such as utoronto.ca or outlook.office.com.");
 }
 
 /** One connection to a Chrome's browser-level DevTools socket. `command` rejects once it is gone. */
@@ -1224,8 +1281,11 @@ const LOST =
  */
 const EPOCH = randomBytes(6).toString("hex");
 
-/** Actions that change the page or the tabs: the ones carried out again when the computer went back. */
-const CHANGES = new Set(["navigate", "click", "type", "press", "new_tab", "close_tab"]);
+/**
+ * Actions that change the page, the tabs or the cookies: the ones carried out again when the
+ * computer went back. `logins` sends nothing to a site, so it is always safe to carry out again.
+ */
+const CHANGES = new Set(["navigate", "click", "type", "press", "new_tab", "close_tab", "logins"]);
 
 /**
  * Said with the first action after the computer came back in an older state. Measured 2026-12-09:
@@ -1381,11 +1441,14 @@ export function createBroker(config, deps = {}) {
   const launch = deps.launch ?? chromeLauncher(config, log);
   const witness = deps.witness ?? (() => ({}));
   const wait = deps.waitForChrome ?? waitForChrome;
-  const seed =
-    deps.seed ??
-    (async (wsUrl) =>
-      applyCookies(wsUrl, seedCookies(fs.readFileSync(config.seed, "utf8"), now() / 1000)));
-  const act = deps.act ?? runAction;
+  const readSeed = deps.readSeed ?? (() => fs.readFileSync(config.seed, "utf8"));
+  const apply = deps.applyCookies ?? applyCookies;
+  const seed = deps.seed ?? (async (wsUrl) => apply(wsUrl, seedCookies(readSeed(), now() / 1000)));
+  const browse = deps.act ?? runAction;
+  const act = (wsUrl, input) =>
+    input.action === "logins"
+      ? importLogins(wsUrl, input, readSeed, now(), apply)
+      : browse(wsUrl, input);
   const token = deps.token ?? fs.readFileSync(config.tokenFile, "utf8").trim();
   const stateFile = path.join(config.home, "state.json");
   const profiles = path.join(config.home, "profiles");
